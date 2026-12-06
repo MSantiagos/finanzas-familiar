@@ -195,9 +195,25 @@ export function createDefaultState() {
   };
 }
 
+function cmpStr(a, b) {
+  const sa = String(a || '');
+  const sb = String(b || '');
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+function normIso(val) {
+  const raw = String(val || '').trim();
+  if (!raw) return '';
+  const ms = Date.parse(raw);
+  if (!Number.isNaN(ms)) {
+    return new Date(ms).toISOString();
+  }
+  return raw;
+}
+
 function mergeTwoTransactions(prev, cand) {
-  const prevStamp = String(prev.updatedAt || prev.createdAt || '');
-  const candStamp = String(cand.updatedAt || cand.createdAt || '');
+  const prevStamp = normIso(prev.updatedAt || prev.createdAt || '');
+  const candStamp = normIso(cand.updatedAt || cand.createdAt || '');
   const prevRec = Boolean(prev.reconciled);
   const candRec = Boolean(cand.reconciled);
 
@@ -231,9 +247,10 @@ function mergeTwoTransactions(prev, cand) {
 }
 
 /**
- * Fusiona de manera determinista, idempotente y conmutativa dos estados familiares (CRDT-Lite por ID + Tombstones).
+ * Fusiona de manera determinista, idempotente y conmutativa dos estados familiares (CRDT LWW-Element-Set).
  * Garantiza que si Mauricio y Marie registran gastos al mismo tiempo en sus iPhones,
- * ningún movimiento se pierda ni sobrescriba al otro.
+ * ningún movimiento se pierda ni sobrescriba al otro, permitiendo además restaurar ("Deshacer")
+ * movimientos cuando su updatedAt es posterior al tombstone.
  */
 export function mergeFamilyStates(stateA, stateB) {
   if (!stateA || typeof stateA !== 'object') return stateB;
@@ -242,8 +259,8 @@ export function mergeFamilyStates(stateA, stateB) {
   // 1. Unir mapa de IDs eliminados (tombstones) conservando el timestamp más reciente
   const deletedTransactionIds = { ...(stateA.deletedTransactionIds || {}) };
   for (const [txId, delTs] of Object.entries(stateB.deletedTransactionIds || {})) {
-    const prevTs = String(deletedTransactionIds[txId] || '');
-    if (!prevTs || String(delTs) >= prevTs) {
+    const prevTs = normIso(deletedTransactionIds[txId] || '');
+    if (!prevTs || normIso(delTs) >= prevTs) {
       deletedTransactionIds[txId] = delTs;
     }
   }
@@ -260,11 +277,20 @@ export function mergeFamilyStates(stateA, stateB) {
     (hasDemoA && Array.isArray(stateB.transactions) && !hasDemoB) ||
     (hasDemoB && Array.isArray(stateA.transactions) && !hasDemoA);
 
-  // 2. Unir transacciones por ID respetando eliminados, ediciones más recientes y preservación de reconciled
+  // 2. Unir transacciones por ID respetando LWW contra tombstones, ediciones más recientes y preservación de reconciled
   const txMap = new Map();
   for (const tx of [...txsA, ...txsB]) {
     if (!tx || !tx.id) continue;
-    if (deletedTransactionIds[tx.id]) continue;
+    const delTs = deletedTransactionIds[tx.id];
+    if (delTs) {
+      const txStamp = normIso(tx.updatedAt || tx.createdAt || '');
+      const delStamp = normIso(delTs);
+      if (txStamp && delStamp && txStamp > delStamp) {
+        delete deletedTransactionIds[tx.id];
+      } else {
+        continue;
+      }
+    }
     if (demoCleared && tx.isDemo) continue;
 
     const existing = txMap.get(tx.id);
@@ -277,9 +303,9 @@ export function mergeFamilyStates(stateA, stateB) {
 
   const mergedTransactions = Array.from(txMap.values()).sort(
     (a, b) =>
-      String(b.date || '').localeCompare(String(a.date || '')) ||
-      String(b.createdAt || '').localeCompare(String(a.createdAt || '')) ||
-      String(b.id || '').localeCompare(String(a.id || ''))
+      cmpStr(b.date, a.date) ||
+      cmpStr(b.createdAt, a.createdAt) ||
+      cmpStr(b.id, a.id)
   );
 
   // 3. Unir contactos aprendidos
@@ -289,8 +315,8 @@ export function mergeFamilyStates(stateA, stateB) {
     if (!prevC || typeof prevC !== 'object' || typeof cval !== 'object') {
       learnedContacts[ck] = cval;
     } else {
-      const uA = String(prevC.updatedAt || '');
-      const uB = String(cval.updatedAt || '');
+      const uA = normIso(prevC.updatedAt || '');
+      const uB = normIso(cval.updatedAt || '');
       if (uB >= uA) {
         learnedContacts[ck] = cval;
       }
@@ -305,10 +331,10 @@ export function mergeFamilyStates(stateA, stateB) {
     if (!cfgA || typeof cfgA !== 'object') {
       monthlyBudgets[ym] = cfgB;
     } else {
-      const uA = String(cfgA.updatedAt || '');
-      const uB = String(cfgB.updatedAt || '');
-      const lockUA = String(cfgA.lockedCategoriesUpdatedAt || cfgA.updatedAt || '');
-      const lockUB = String(cfgB.lockedCategoriesUpdatedAt || cfgB.updatedAt || '');
+      const uA = normIso(cfgA.updatedAt || '');
+      const uB = normIso(cfgB.updatedAt || '');
+      const lockUA = normIso(cfgA.lockedCategoriesUpdatedAt || cfgA.updatedAt || '');
+      const lockUB = normIso(cfgB.lockedCategoriesUpdatedAt || cfgB.updatedAt || '');
 
       let mergedLocks;
       let mergedLocksUpdatedAt;
@@ -323,10 +349,10 @@ export function mergeFamilyStates(stateA, stateB) {
           ...(cfgB.lockedCategories || {}),
           ...(cfgA.lockedCategories || {})
         };
-        mergedLocksUpdatedAt = cfgA.lockedCategoriesUpdatedAt || cfgB.lockedCategoriesUpdatedAt || uA || uB;
+        mergedLocksUpdatedAt = cfgA.lockedCategoriesUpdatedAt || cfgB.lockedCategoriesUpdatedAt || cfgA.updatedAt || cfgB.updatedAt || '';
       }
 
-      if (uB > uA) {
+      if (uB >= uA) {
         monthlyBudgets[ym] = {
           ...cfgA,
           ...cfgB,
@@ -352,11 +378,11 @@ export function mergeFamilyStates(stateA, stateB) {
     }
   }
 
-  // 5. Unir plantillas de gastos fijos por ID respetando deletedFixedTemplateIds y ordenar de forma determinista
+  // 5. Unir plantillas de gastos fijos por ID respetando deletedFixedTemplateIds (LWW) y ordenar de forma determinista
   const deletedFixedTemplateIds = { ...(stateA.deletedFixedTemplateIds || {}) };
   for (const [fId, delTs] of Object.entries(stateB.deletedFixedTemplateIds || {})) {
-    const prevTs = String(deletedFixedTemplateIds[fId] || '');
-    if (!prevTs || String(delTs) >= prevTs) {
+    const prevTs = normIso(deletedFixedTemplateIds[fId] || '');
+    if (!prevTs || normIso(delTs) >= prevTs) {
       deletedFixedTemplateIds[fId] = delTs;
     }
   }
@@ -364,7 +390,16 @@ export function mergeFamilyStates(stateA, stateB) {
   const tplMap = new Map();
   for (const tpl of [...(stateA.fixedTemplates || []), ...(stateB.fixedTemplates || [])]) {
     if (!tpl || !tpl.id) continue;
-    if (deletedFixedTemplateIds[tpl.id]) continue;
+    const delTs = deletedFixedTemplateIds[tpl.id];
+    if (delTs) {
+      const tplStamp = normIso(tpl.updatedAt || tpl.createdAt || '');
+      const delStamp = normIso(delTs);
+      if (tplStamp && delStamp && tplStamp > delStamp) {
+        delete deletedFixedTemplateIds[tpl.id];
+      } else {
+        continue;
+      }
+    }
     const normalizedTpl =
       tpl.id === 'fix_suscripciones' && tpl.categoryId === 'gustos_personales'
         ? { ...tpl, categoryId: 'suscripciones' }
@@ -373,8 +408,8 @@ export function mergeFamilyStates(stateA, stateB) {
     if (!prevTpl) {
       tplMap.set(normalizedTpl.id, normalizedTpl);
     } else {
-      const uA = String(prevTpl.updatedAt || '');
-      const uB = String(normalizedTpl.updatedAt || '');
+      const uA = normIso(prevTpl.updatedAt || '');
+      const uB = normIso(normalizedTpl.updatedAt || '');
       if (uB >= uA) {
         tplMap.set(normalizedTpl.id, normalizedTpl);
       }
@@ -387,14 +422,14 @@ export function mergeFamilyStates(stateA, stateB) {
     if (idxA !== -1 && idxB !== -1) return idxA - idxB;
     if (idxA !== -1) return -1;
     if (idxB !== -1) return 1;
-    return String(a.id || '').localeCompare(String(b.id || ''));
+    return cmpStr(a.id, b.id);
   });
 
   // 5b. Unir Bóveda de Patrimonio Intocable (patrimonyItems + deletedPatrimonyIds)
   const deletedPatrimonyIds = { ...(stateA.deletedPatrimonyIds || {}) };
   for (const [pId, delTs] of Object.entries(stateB.deletedPatrimonyIds || {})) {
-    const prevTs = String(deletedPatrimonyIds[pId] || '');
-    if (!prevTs || String(delTs) >= prevTs) {
+    const prevTs = normIso(deletedPatrimonyIds[pId] || '');
+    if (!prevTs || normIso(delTs) >= prevTs) {
       deletedPatrimonyIds[pId] = delTs;
     }
   }
@@ -402,13 +437,22 @@ export function mergeFamilyStates(stateA, stateB) {
   const patMap = new Map();
   for (const item of [...(stateA.patrimonyItems || []), ...(stateB.patrimonyItems || [])]) {
     if (!item || !item.id) continue;
-    if (deletedPatrimonyIds[item.id]) continue;
+    const delTs = deletedPatrimonyIds[item.id];
+    if (delTs) {
+      const itemStamp = normIso(item.updatedAt || item.createdAt || '');
+      const delStamp = normIso(delTs);
+      if (itemStamp && delStamp && itemStamp > delStamp) {
+        delete deletedPatrimonyIds[item.id];
+      } else {
+        continue;
+      }
+    }
     const prevItem = patMap.get(item.id);
     if (!prevItem) {
       patMap.set(item.id, { ...item });
     } else {
-      const uA = String(prevItem.updatedAt || prevItem.createdAt || '');
-      const uB = String(item.updatedAt || item.createdAt || '');
+      const uA = normIso(prevItem.updatedAt || prevItem.createdAt || '');
+      const uB = normIso(item.updatedAt || item.createdAt || '');
       if (uB >= uA) {
         patMap.set(item.id, { ...prevItem, ...item });
       }
@@ -417,15 +461,15 @@ export function mergeFamilyStates(stateA, stateB) {
 
   const mergedPatrimonyItems = Array.from(patMap.values()).sort(
     (a, b) =>
-      Number(b.amount || 0) - Number(a.amount || 0) ||
-      String(a.id || '').localeCompare(String(b.id || ''))
+      Number(b.amountCLP ?? b.amount ?? 0) - Number(a.amountCLP ?? a.amount ?? 0) ||
+      cmpStr(a.id, b.id)
   );
 
   // 5c. Unir familyConfig por updatedAt para evitar que valores por defecto pisen cambios reales
   let mergedFamilyConfig = stateB.familyConfig || stateA.familyConfig;
   if (stateA.familyConfig && stateB.familyConfig) {
-    const fcUA = String(stateA.familyConfig.updatedAt || '');
-    const fcUB = String(stateB.familyConfig.updatedAt || '');
+    const fcUA = normIso(stateA.familyConfig.updatedAt || '');
+    const fcUB = normIso(stateB.familyConfig.updatedAt || '');
     if (fcUA && fcUB) {
       mergedFamilyConfig = fcUB >= fcUA ? stateB.familyConfig : stateA.familyConfig;
     } else if (fcUA && !fcUB) {
@@ -438,8 +482,8 @@ export function mergeFamilyStates(stateA, stateB) {
   // 5d. Unir Suscripciones Anuales Dinámicas (annualSubscriptions + deletedAnnualSubscriptionIds)
   const deletedAnnualSubscriptionIds = { ...(stateA.deletedAnnualSubscriptionIds || {}) };
   for (const [subId, delTs] of Object.entries(stateB.deletedAnnualSubscriptionIds || {})) {
-    const prevTs = String(deletedAnnualSubscriptionIds[subId] || '');
-    if (!prevTs || String(delTs) >= prevTs) {
+    const prevTs = normIso(deletedAnnualSubscriptionIds[subId] || '');
+    if (!prevTs || normIso(delTs) >= prevTs) {
       deletedAnnualSubscriptionIds[subId] = delTs;
     }
   }
@@ -447,13 +491,22 @@ export function mergeFamilyStates(stateA, stateB) {
   const annualSubMap = new Map();
   for (const sub of [...(stateA.annualSubscriptions || []), ...(stateB.annualSubscriptions || [])]) {
     if (!sub || !sub.id) continue;
-    if (deletedAnnualSubscriptionIds[sub.id]) continue;
+    const delTs = deletedAnnualSubscriptionIds[sub.id];
+    if (delTs) {
+      const subStamp = normIso(sub.updatedAt || sub.createdAt || '');
+      const delStamp = normIso(delTs);
+      if (subStamp && delStamp && subStamp > delStamp) {
+        delete deletedAnnualSubscriptionIds[sub.id];
+      } else {
+        continue;
+      }
+    }
     const prevSub = annualSubMap.get(sub.id);
     if (!prevSub) {
       annualSubMap.set(sub.id, { ...sub });
     } else {
-      const uA = String(prevSub.updatedAt || prevSub.createdAt || '');
-      const uB = String(sub.updatedAt || sub.createdAt || '');
+      const uA = normIso(prevSub.updatedAt || prevSub.createdAt || '');
+      const uB = normIso(sub.updatedAt || sub.createdAt || '');
       if (uB >= uA) {
         annualSubMap.set(sub.id, { ...prevSub, ...sub });
       }
@@ -463,17 +516,26 @@ export function mergeFamilyStates(stateA, stateB) {
   const mergedAnnualSubscriptions = Array.from(annualSubMap.values()).sort(
     (a, b) =>
       Number(a.billingMonth || 1) - Number(b.billingMonth || 1) ||
-      String(a.name || '').localeCompare(String(b.name || '')) ||
-      String(a.id || '').localeCompare(String(b.id || ''))
+      cmpStr(a.name, b.name) ||
+      cmpStr(a.id, b.id)
   );
 
-  // 6. Unir credenciales compartidas en red familiar conservando claves no vacías
+  // 6. Unir credenciales compartidas en red familiar (con soporte LWW por updatedAt para permitir rotación/revocación)
+  const siA = stateA.sharedIntegrations && typeof stateA.sharedIntegrations === 'object' ? stateA.sharedIntegrations : {};
+  const siB = stateB.sharedIntegrations && typeof stateB.sharedIntegrations === 'object' ? stateB.sharedIntegrations : {};
+  const siUA = normIso(siA.updatedAt || '');
+  const siUB = normIso(siB.updatedAt || '');
+
   const sharedIntegrations = {
     googleSheetsWebhookUrl: '',
     geminiApiKey: ''
   };
-  for (const src of [stateA.sharedIntegrations || {}, stateB.sharedIntegrations || {}]) {
-    if (src && typeof src === 'object') {
+  if (siUA && siUB) {
+    const first = siUB >= siUA ? siA : siB;
+    const second = siUB >= siUA ? siB : siA;
+    Object.assign(sharedIntegrations, first, second);
+  } else {
+    for (const src of [siA, siB]) {
       for (const [k, v] of Object.entries(src)) {
         if (v !== undefined && v !== null && String(v).trim() !== '') {
           sharedIntegrations[k] = v;
@@ -491,22 +553,30 @@ export function mergeFamilyStates(stateA, stateB) {
   }
 
   // Sincronizar hacia userPrefs locales si llegaron credenciales desde el otro dispositivo
-  const prefs = loadUserPrefs();
-  let prefsChanged = false;
-  if (sharedIntegrations.googleSheetsWebhookUrl && !prefs.googleSheetsWebhookUrl) {
-    prefs.googleSheetsWebhookUrl = sharedIntegrations.googleSheetsWebhookUrl;
-    prefsChanged = true;
-  }
-  if (sharedIntegrations.geminiApiKey && !prefs.geminiApiKey) {
-    prefs.geminiApiKey = sharedIntegrations.geminiApiKey;
-    prefsChanged = true;
-  }
-  if (prefsChanged) {
-    saveUserPrefs(prefs);
+  try {
+    const prefs = loadUserPrefs();
+    let prefsChanged = false;
+    if (sharedIntegrations.googleSheetsWebhookUrl && !prefs.googleSheetsWebhookUrl) {
+      prefs.googleSheetsWebhookUrl = sharedIntegrations.googleSheetsWebhookUrl;
+      prefsChanged = true;
+    }
+    if (sharedIntegrations.geminiApiKey && !prefs.geminiApiKey) {
+      prefs.geminiApiKey = sharedIntegrations.geminiApiKey;
+      prefsChanged = true;
+    }
+    if (sharedIntegrations.syncPin && !prefs.syncPin) {
+      prefs.syncPin = sharedIntegrations.syncPin;
+      prefsChanged = true;
+    }
+    if (prefsChanged) {
+      saveUserPrefs(prefs);
+    }
+  } catch {
+    // Ignorar en entornos de solo lectura
   }
 
-  const stampA = String(stateA.lastUpdated || '');
-  const stampB = String(stateB.lastUpdated || '');
+  const stampA = normIso(stateA.lastUpdated || '');
+  const stampB = normIso(stateB.lastUpdated || '');
   const latestStamp = stampB >= stampA ? (stateB.lastUpdated || stateA.lastUpdated) : stateA.lastUpdated;
   const fallbackStamp = latestStamp || '1970-01-01T00:00:00.000Z';
 
@@ -599,29 +669,60 @@ export function hasPendingSync() {
   return Boolean(q.localWifi || q.googleSheets);
 }
 
+function isCloudStaticHost() {
+  try {
+    const loc = typeof window !== 'undefined' ? window.location : globalThis?.location;
+    if (!loc || !loc.hostname) return false;
+    return /github\.io$/i.test(loc.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function getLocalApiHeaders(prefs = null, state = null) {
+  const p = prefs || loadUserPrefs();
+  const pin = String(p?.syncPin || state?.sharedIntegrations?.syncPin || '').trim();
+  const headers = { 'Content-Type': 'application/json' };
+  if (pin) {
+    headers['X-Family-Pin'] = pin;
+  }
+  return headers;
+}
+
 export async function flushPendingSyncQueue(currentState = null) {
   const queue = getPendingSyncQueue();
   let state = currentState || loadState();
+  let anyChanged = false;
   const prefs = loadUserPrefs();
 
-  if (queue.localWifi) {
+  if (queue.localWifi && !isCloudStaticHost()) {
     try {
       const resp = await fetch('/api/state', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getLocalApiHeaders(prefs, state),
         body: JSON.stringify({ payload: state })
       });
       if (resp && resp.ok) {
         const res = await resp.json();
         if (res && res.status === 'ok' && res.payload) {
+          const prev = state;
           state = mergeFamilyStates(state, res.payload);
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+          if (hasSignificantStateDiff(prev, state)) {
+            anyChanged = true;
+          }
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+          } catch {
+            // Ignorar QuotaExceededError
+          }
         }
         clearPendingSync('localWifi');
       }
     } catch {
       // Mantiene localWifi en cola hasta que vuelva la red
     }
+  } else if (queue.localWifi && isCloudStaticHost()) {
+    clearPendingSync('localWifi');
   }
 
   if (queue.googleSheets) {
@@ -632,7 +733,14 @@ export async function flushPendingSyncQueue(currentState = null) {
       '';
     if (webhookUrl) {
       try {
-        await pushStateToGoogleSheets(state, webhookUrl);
+        const res = await pushStateToGoogleSheets(state, webhookUrl);
+        if (res && res.payload) {
+          const prev = state;
+          state = mergeFamilyStates(state, res.payload);
+          if (hasSignificantStateDiff(prev, state)) {
+            anyChanged = true;
+          }
+        }
         clearPendingSync('googleSheets');
       } catch {
         // Mantiene googleSheets en cola hasta que vuelva la red
@@ -644,6 +752,7 @@ export async function flushPendingSyncQueue(currentState = null) {
 
   return {
     flushed: !hasPendingSync(),
+    changed: anyChanged,
     state,
     pending: getPendingSyncQueue()
   };
@@ -703,11 +812,13 @@ export function hasSignificantStateDiff(stateA, stateB) {
   if (stableStringify(stateA.categories || []) !== stableStringify(stateB.categories || [])) return true;
   if (stableStringify(stateA.monthlyBudgets || {}) !== stableStringify(stateB.monthlyBudgets || {})) return true;
   if (stableStringify(stateA.fixedTemplates || []) !== stableStringify(stateB.fixedTemplates || [])) return true;
+  if (stableStringify(stateA.deletedFixedTemplateIds || {}) !== stableStringify(stateB.deletedFixedTemplateIds || {})) return true;
   if (stableStringify(stateA.annualSubscriptions || []) !== stableStringify(stateB.annualSubscriptions || [])) return true;
   if (stableStringify(stateA.deletedAnnualSubscriptionIds || {}) !== stableStringify(stateB.deletedAnnualSubscriptionIds || {})) return true;
   if (stableStringify(stateA.patrimonyItems || []) !== stableStringify(stateB.patrimonyItems || [])) return true;
   if (stableStringify(stateA.deletedPatrimonyIds || {}) !== stableStringify(stateB.deletedPatrimonyIds || {})) return true;
   if (stableStringify(stateA.familyConfig || {}) !== stableStringify(stateB.familyConfig || {})) return true;
+  if (stableStringify(stateA.sharedIntegrations || {}) !== stableStringify(stateB.sharedIntegrations || {})) return true;
   return false;
 }
 
@@ -722,6 +833,7 @@ export function loadState() {
     const parsed = JSON.parse(raw);
     if (!parsed.learnedContacts) parsed.learnedContacts = {};
     if (!parsed.deletedTransactionIds) parsed.deletedTransactionIds = {};
+    if (!parsed.deletedFixedTemplateIds) parsed.deletedFixedTemplateIds = {};
     if (!Array.isArray(parsed.annualSubscriptions)) parsed.annualSubscriptions = [];
     if (!parsed.deletedAnnualSubscriptionIds) parsed.deletedAnnualSubscriptionIds = {};
     if (!Array.isArray(parsed.patrimonyItems)) parsed.patrimonyItems = [];
@@ -730,7 +842,8 @@ export function loadState() {
       const prefs = loadUserPrefs();
       parsed.sharedIntegrations = {
         googleSheetsWebhookUrl: prefs.googleSheetsWebhookUrl || '',
-        geminiApiKey: prefs.geminiApiKey || ''
+        geminiApiKey: prefs.geminiApiKey || '',
+        syncPin: prefs.syncPin || ''
       };
     }
     return ensureMonthBudget(parsed, getCurrentYearMonth());
@@ -760,7 +873,7 @@ function normalizeCategoriesCatalog(rawCategories) {
     if (idxA !== -1 && idxB !== -1) return idxA - idxB;
     if (idxA !== -1) return -1;
     if (idxB !== -1) return 1;
-    return String(a.id || '').localeCompare(String(b.id || ''));
+    return cmpStr(a.id, b.id);
   });
 }
 
@@ -875,6 +988,9 @@ export function saveState(state, options = {}) {
   if (prefs.geminiApiKey) {
     state.sharedIntegrations.geminiApiKey = prefs.geminiApiKey;
   }
+  if (prefs.syncPin) {
+    state.sharedIntegrations.syncPin = prefs.syncPin;
+  }
 
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -882,10 +998,10 @@ export function saveState(state, options = {}) {
     console.error('Error guardando en localStorage:', err);
   }
 
-  if (!options.skipLocalServerSync && typeof fetch === 'function') {
+  if (!options.skipLocalServerSync && typeof fetch === 'function' && !isCloudStaticHost()) {
     fetch('/api/state', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getLocalApiHeaders(prefs, state),
       body: JSON.stringify({ payload: state })
     })
       .then((r) => {
@@ -900,7 +1016,11 @@ export function saveState(state, options = {}) {
           const latestLocal = loadState();
           const merged = mergeFamilyStates(latestLocal, res.payload);
           const changed = hasSignificantStateDiff(latestLocal, merged);
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+          } catch {
+            // Ignorar QuotaExceededError
+          }
           clearPendingSync('localWifi');
           if (changed) {
             notifyAsyncStateMerged(merged, 'localWifi');
@@ -927,11 +1047,17 @@ export function saveState(state, options = {}) {
  * Sincroniza y fusiona determinísticamente el estado con el servidor WiFi local (/api/state).
  */
 export async function syncFromLocalWifiServer(currentState) {
+  if (isCloudStaticHost()) {
+    return null;
+  }
   if (Date.now() - lastLocalSaveTimeMs < 3500) {
     return null;
   }
   try {
-    const resp = await fetch(`/api/state?t=${Date.now()}`);
+    const prefs = loadUserPrefs();
+    const resp = await fetch(`/api/state?t=${Date.now()}`, {
+      headers: getLocalApiHeaders(prefs, currentState)
+    });
     if (!resp.ok) {
       markPendingSync('localWifi');
       return null;
@@ -944,24 +1070,28 @@ export async function syncFromLocalWifiServer(currentState) {
       const changedVsServer = hasSignificantStateDiff(data.payload, merged);
 
       // Guardar en localStorage sin disparar bucle infinito
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+      } catch {
+        // Ignorar QuotaExceededError
+      }
       clearPendingSync('localWifi');
 
       // Si nuestra fusión local aportó cambios que el servidor aún no tenía, enviárselos
       if (changedVsServer) {
         fetch('/api/state', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getLocalApiHeaders(prefs, merged),
           body: JSON.stringify({ payload: merged })
         }).catch(() => {
           markPendingSync('localWifi');
         });
       }
 
-      const prefs = loadUserPrefs();
-      prefs.lastSyncAt = new Date().toISOString();
-      prefs.lastSyncStatus = 'wifi_ok';
-      saveUserPrefs(prefs);
+      const latestPrefs = loadUserPrefs();
+      latestPrefs.lastSyncAt = new Date().toISOString();
+      latestPrefs.lastSyncStatus = 'wifi_ok';
+      saveUserPrefs(latestPrefs);
 
       return {
         state: merged,
@@ -989,12 +1119,14 @@ export function loadUserPrefs() {
         theme: 'light',
         googleSheetsWebhookUrl: '',
         geminiApiKey: '',
+        syncPin: '',
         lastSyncAt: null,
         lastSyncStatus: 'local'
       };
     }
     const parsed = JSON.parse(raw);
     if (!parsed.theme) parsed.theme = 'light';
+    if (parsed.syncPin === undefined) parsed.syncPin = '';
     return parsed;
   } catch {
     return {
@@ -1003,6 +1135,7 @@ export function loadUserPrefs() {
       theme: 'light',
       googleSheetsWebhookUrl: '',
       geminiApiKey: '',
+      syncPin: '',
       lastSyncAt: null,
       lastSyncStatus: 'local'
     };
@@ -1010,7 +1143,11 @@ export function loadUserPrefs() {
 }
 
 export function saveUserPrefs(prefs) {
-  localStorage.setItem(USER_PREFS_KEY, JSON.stringify(prefs));
+  try {
+    localStorage.setItem(USER_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignorar QuotaExceededError
+  }
   return prefs;
 }
 
@@ -1018,6 +1155,9 @@ export async function pushStateToGoogleSheets(state, webhookUrl) {
   if (!webhookUrl || !webhookUrl.startsWith('https://script.google.com/')) {
     throw new Error('URL de Google Apps Script inválida.');
   }
+
+  const prefs = loadUserPrefs();
+  const syncPin = String(prefs.syncPin || state?.sharedIntegrations?.syncPin || '').trim();
 
   let response;
   try {
@@ -1028,6 +1168,7 @@ export async function pushStateToGoogleSheets(state, webhookUrl) {
       },
       body: JSON.stringify({
         action: 'SYNC_UP',
+        syncPin,
         payload: state
       }),
       redirect: 'follow'
@@ -1043,20 +1184,29 @@ export async function pushStateToGoogleSheets(state, webhookUrl) {
   }
 
   const data = await response.json();
+  if (!data || data.status === 'error') {
+    markPendingSync('googleSheets');
+    throw new Error(data?.message || 'Error devuelto por Google Apps Script');
+  }
+
   if (data && data.status === 'ok' && data.payload) {
     const latestLocal = loadState() || state;
     const merged = mergeFamilyStates(latestLocal, data.payload);
     const changed = hasSignificantStateDiff(latestLocal, merged);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+    } catch {
+      // Ignorar QuotaExceededError
+    }
     if (changed) {
       notifyAsyncStateMerged(merged, 'googleSheets');
     }
   }
   clearPendingSync('googleSheets');
-  const prefs = loadUserPrefs();
-  prefs.lastSyncAt = new Date().toISOString();
-  prefs.lastSyncStatus = 'synced';
-  saveUserPrefs(prefs);
+  const latestPrefs = loadUserPrefs();
+  latestPrefs.lastSyncAt = new Date().toISOString();
+  latestPrefs.lastSyncStatus = 'synced';
+  saveUserPrefs(latestPrefs);
   return data;
 }
 
@@ -1071,8 +1221,11 @@ export async function syncFromCloudGoogleSheets(currentState) {
     return null;
   }
 
+  const syncPin = String(prefs.syncPin || currentState?.sharedIntegrations?.syncPin || '').trim();
+  const pinParam = syncPin ? `&pin=${encodeURIComponent(syncPin)}` : '';
+
   try {
-    const url = `${webhookUrl}${webhookUrl.includes('?') ? '&' : '?'}action=SYNC_DOWN&t=${Date.now()}`;
+    const url = `${webhookUrl}${webhookUrl.includes('?') ? '&' : '?'}action=SYNC_DOWN${pinParam}&t=${Date.now()}`;
     const response = await fetch(url, {
       method: 'GET',
       redirect: 'follow'
@@ -1080,13 +1233,21 @@ export async function syncFromCloudGoogleSheets(currentState) {
     if (!response.ok) return null;
 
     const result = await response.json();
+    if (result && result.status === 'error') {
+      markPendingSync('googleSheets');
+      return null;
+    }
     if (result && result.status === 'ok' && result.payload && Array.isArray(result.payload.transactions)) {
       const baseLocal = loadState() || currentState;
       const merged = mergeFamilyStates(baseLocal, result.payload);
       const changedVsLocal = hasSignificantStateDiff(baseLocal, merged);
       const changedVsRemote = hasSignificantStateDiff(result.payload, merged);
 
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+      } catch {
+        // Ignorar QuotaExceededError
+      }
       clearPendingSync('googleSheets');
 
       if (changedVsRemote) {
@@ -1117,7 +1278,11 @@ export async function pullStateFromGoogleSheets(webhookUrl, currentState = null)
     throw new Error('URL de Google Apps Script inválida.');
   }
 
-  const url = `${webhookUrl}${webhookUrl.includes('?') ? '&' : '?'}action=SYNC_DOWN&t=${Date.now()}`;
+  const prefs = loadUserPrefs();
+  const syncPin = String(prefs.syncPin || currentState?.sharedIntegrations?.syncPin || '').trim();
+  const pinParam = syncPin ? `&pin=${encodeURIComponent(syncPin)}` : '';
+
+  const url = `${webhookUrl}${webhookUrl.includes('?') ? '&' : '?'}action=SYNC_DOWN${pinParam}&t=${Date.now()}`;
   const response = await fetch(url, {
     method: 'GET',
     redirect: 'follow'
@@ -1128,15 +1293,18 @@ export async function pullStateFromGoogleSheets(webhookUrl, currentState = null)
   }
 
   const result = await response.json();
+  if (result && result.status === 'error') {
+    throw new Error(result.message || 'Error devuelto por Google Apps Script');
+  }
   if (result && result.status === 'ok' && result.payload && Array.isArray(result.payload.transactions)) {
     const base = currentState || loadState();
     const mergedState = mergeFamilyStates(base, result.payload);
     saveState(mergedState, { skipCloudSync: true, skipLocalServerSync: true });
     clearPendingSync('googleSheets');
-    const prefs = loadUserPrefs();
-    prefs.lastSyncAt = new Date().toISOString();
-    prefs.lastSyncStatus = 'synced';
-    saveUserPrefs(prefs);
+    const latestPrefs = loadUserPrefs();
+    latestPrefs.lastSyncAt = new Date().toISOString();
+    latestPrefs.lastSyncStatus = 'synced';
+    saveUserPrefs(latestPrefs);
     return mergedState;
   }
   return null;

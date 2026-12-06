@@ -2,32 +2,43 @@
 <html lang="es-CL">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0f172a" />
+  <meta name="application-name" content="Finanzas Familiar" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="Finanzas Familiar" />
+  <meta name="apple-mobile-web-app-title" content="Finanzas" />
+  <meta name="format-detection" content="telephone=no" />
   <title>Finanzas Familiar — Presupuesto, Escudo CMR y Conciliador</title>
-  <link rel="manifest" href="./manifest.json" />
-  <link rel="stylesheet" href="./styles.css?v=23" />
-  <!-- Librería SheetJS para exportar e importar archivos Microsoft Excel (.xlsx) reales -->
-  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js" defer></script>
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/icons/icon-32.png" />
+  <link rel="icon" type="image/svg+xml" href="./assets/icons/icon.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./assets/icons/apple-touch-icon-180.png" />
+  <link rel="manifest" href="./manifest.json?v=24" />
+  <link rel="stylesheet" href="./styles.css?v=24" />
+  <!-- Librería SheetJS local (xlsx-0.20.3) para exportar e importar Excel (.xlsx) 100% offline -->
+  <script src="./vendor/xlsx-0.20.3.full.min.js" defer></script>
 </head>
 <body>
   <div id="app-root"></div>
   <div id="toast-container"></div>
 
-  <script type="module" src="./src/app.js?v=23"></script>
+  <script type="module" src="./src/app.js?v=24"></script>
   <script>
     if ('serviceWorker' in navigator) {
+      let swReloading = false;
       window.addEventListener('load', async () => {
         try {
-          const regs = await navigator.serviceWorker.getRegistrations();
-          for (const reg of regs) {
-            await reg.update();
-          }
           if (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1') {
-            navigator.serviceWorker.register('./sw.js?v=23').catch(() => {});
+            const hadController = Boolean(navigator.serviceWorker.controller);
+            navigator.serviceWorker.addEventListener('controllerchange', () => {
+              if (!hadController || swReloading) return;
+              swReloading = true;
+              window.location.reload();
+            });
+            const reg = await navigator.serviceWorker.register('./sw.js?v=24', { scope: './' });
+            reg.update().catch(() => {});
           }
         } catch (e) {}
       });

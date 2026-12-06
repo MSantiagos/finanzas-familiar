@@ -192,11 +192,39 @@ export function normalizeBankDescription(rawDescription, options = {}) {
 }
 
 export function buildBankFingerprint(dateISO, amount, description, flow = 'out') {
+  const norm = normalizeBankDescription(description || '');
+  const cleanDesc = String(norm || description || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .slice(0, 28);
+  return `fp_${dateISO}_${flow}_${Math.round(Number(amount || 0))}_${cleanDesc}`;
+}
+
+function buildLegacyRawFingerprint(dateISO, amount, description, flow = 'out') {
   const cleanDesc = String(description || '')
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '')
     .slice(0, 28);
   return `fp_${dateISO}_${flow}_${Math.round(Number(amount || 0))}_${cleanDesc}`;
+}
+
+function splitCommaRespectingQuotes(line) {
+  const out = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (ch === ',' && !inQuotes) {
+      out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
 }
 
 export function normalizeContactKey(description) {
@@ -323,7 +351,8 @@ export function guessPaymentMethodFromSource(sourceText, defaultMethod = 'cmr_fa
 export function detectInternalOrCardPayment(
   description,
   wifeName = 'Marie',
-  husbandKeywords = ['mauricio', 'mauricio santiago', 'santiagos']
+  husbandKeywords = ['mauricio', 'mismo titular'],
+  ownAccountTokens = []
 ) {
   const lower = stripAccents(String(description || '').toLowerCase());
 
@@ -356,20 +385,24 @@ export function detectInternalOrCardPayment(
   const matchesHusband = husbandKeywords.some((kw) => {
     const cleanKw = stripAccents(String(kw || '').toLowerCase().trim());
     if (!cleanKw) return false;
-    // Evitar confundir el apellido "Santiago" con la ciudad "Santiago CL" o "Metro de Santiago"
     if (cleanKw === 'santiago') {
       return isTransferContext && !/metro\s+de\s+santiago|santiago\s+cl$/i.test(lower) && /\bsantiago\b/i.test(lower);
     }
     return lower.includes(cleanKw);
   });
 
-  // En Banco de Chile, los traspasos propios entre cuentas del mismo titular vienen como "Traspaso A Cuenta:000004422049" o "Traspaso De Cuenta:001380682400"
+  const normalizedOwnTokens = Array.isArray(ownAccountTokens)
+    ? ownAccountTokens
+        .map((t) => String(t || '').toLowerCase().trim())
+        .filter((t) => t.length >= 6)
+    : [];
+  const matchesConfiguredOwnAccount = normalizedOwnTokens.some(
+    (tok) => lower.includes(tok) || lower.includes(tok.replace(/-/g, ''))
+  );
+
+  // En Banco de Chile, los traspasos propios entre cuentas del mismo titular vienen con prefijo numérico "Traspaso A/De Cuenta:00..."
   const isOwnAccountNumberOrPrefix =
-    /traspaso\s+(?:a|de)\s+cuenta\s*:/i.test(lower) ||
-    lower.includes('001380682400') ||
-    lower.includes('000004422049') ||
-    lower.includes('00-138-06824-00') ||
-    lower.includes('00-000-44220-49');
+    /traspaso\s+(?:a|de)\s+cuenta\s*:\s*00[\d-]{6,}/i.test(lower) || matchesConfiguredOwnAccount;
 
   const isSelfKeyword =
     matchesHusband ||
@@ -456,7 +489,7 @@ export function explainBankGlosa(rawDesc, amount = 0, channel = '', accountNumbe
     return 'Compra presencial con tarjeta en razón social "Rosetta SpA" (cafetería / panadería / local gastronómico).';
   }
   if (/^compra\s+algarrobo$|^algarrobo$/i.test(lower)) {
-    return 'Compra presencial en comercio local de Algarrobo (registrado el mismo día que Lider Express Algarrobo y Under Matta).';
+    return 'Compra presencial en comercio local informada con el nombre de la comuna en Redcompra / Transbank.';
   }
   if (/fudo\s*\*/i.test(lower)) {
     return 'Restaurante o cafetería que utiliza el sistema de punto de venta gastronómico "Fudo".';
@@ -476,17 +509,30 @@ export function explainBankGlosa(rawDesc, amount = 0, channel = '', accountNumbe
   return 'Glosa comercial informada directamente por Transbank / Redcompra o el banco emisor.';
 }
 
-export function parseBankStatementText(rawText, fallbackYearMonth = '2026-10', defaultPaymentMethod = 'cmr_falabella') {
+export function parseBankStatementText(
+  rawText,
+  fallbackYearMonth = '2026-10',
+  defaultPaymentMethod = 'cmr_falabella',
+  options = {}
+) {
   if (!rawText || !String(rawText).trim()) return [];
   const lines = String(rawText)
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
 
+  const ownAccounts = options?.familyConfig?.ownBankAccounts || {};
+  const cfgCtaCte = String(ownAccounts.ctaCte || '').trim();
+  const cfgCtaFan = String(ownAccounts.ctaFan || '').trim();
+
   const isBancoDeChileFormat = lines.some(
     (l) => /;CENTRAL;|;PAGO:|;TRASPASO|BANCO DE CHILE|CUENTA FAN|CTA\.?\s*CORRIENTE|CARGOS?\s*(?:\(CLP\))?[;,]|ABONOS?\s*(?:\(CLP\))?[;,]/i.test(l)
   );
-  const isCtaCteHeader = lines.some((l) => /CTA\.?\s*CORRIENTE|CUENTA\s+CORRIENTE|00-138-06824-00|001380682400/i.test(l));
+  const isCtaCteHeader = lines.some((l) => {
+    if (/CTA\.?\s*CORRIENTE|CUENTA\s+CORRIENTE/i.test(l)) return true;
+    if (cfgCtaCte && (l.includes(cfgCtaCte) || l.includes(cfgCtaCte.replace(/-/g, '')))) return true;
+    return /cuenta/i.test(l) && /\b00-(?!000)\d{3}-\d{5}-\d{2}\b/.test(l);
+  });
   let currentBlockMethod =
     isBancoDeChileFormat && defaultPaymentMethod === 'cmr_falabella'
       ? isCtaCteHeader
@@ -495,9 +541,9 @@ export function parseBankStatementText(rawText, fallbackYearMonth = '2026-10', d
       : defaultPaymentMethod;
   let currentAccountNumber =
     currentBlockMethod === 'bch_ctacte'
-      ? '00-138-06824-00'
+      ? cfgCtaCte || 'Cuenta Corriente BCH'
       : currentBlockMethod === 'bch_vista'
-        ? '00-000-44220-49'
+        ? cfgCtaFan || 'Cuenta FAN BCH'
         : 'CMR Falabella';
 
   const parsedRows = [];
@@ -507,13 +553,29 @@ export function parseBankStatementText(rawText, fallbackYearMonth = '2026-10', d
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
 
-    // Detectar cambio de cuenta si el usuario pegó o subió múltiples cartolas juntas
-    if (/00-138-06824-00|001380682400/i.test(line) && /cuenta/i.test(line)) {
-      currentBlockMethod = 'bch_ctacte';
-      currentAccountNumber = '00-138-06824-00';
-    } else if (/00-000-44220-49|000004422049/i.test(line) && /cuenta/i.test(line)) {
-      currentBlockMethod = 'bch_vista';
-      currentAccountNumber = '00-000-44220-49';
+    // Detectar cambio de cuenta dinámicamente si el usuario pegó o subió múltiples cartolas juntas
+    if (/^===\s*ARCHIVO:/i.test(line)) {
+      headerMap = null;
+      continue;
+    }
+    if (/cuenta/i.test(line)) {
+      const fanMatch = line.match(/\b(00-000-\d{5}-\d{2}|00000\d{7})\b/);
+      const ctaCteMatch = line.match(/\b(00-(?!000)\d{3}-\d{5}-\d{2}|00(?!000)\d{10})\b/);
+      if (
+        (cfgCtaCte && (line.includes(cfgCtaCte) || line.includes(cfgCtaCte.replace(/-/g, '')))) ||
+        ctaCteMatch ||
+        /cta\.?\s*corriente|cuenta\s+corriente/i.test(line)
+      ) {
+        currentBlockMethod = 'bch_ctacte';
+        currentAccountNumber = ctaCteMatch ? ctaCteMatch[1] : cfgCtaCte || 'Cuenta Corriente BCH';
+      } else if (
+        (cfgCtaFan && (line.includes(cfgCtaFan) || line.includes(cfgCtaFan.replace(/-/g, '')))) ||
+        fanMatch ||
+        /cuenta\s+fan|cuenta\s+vista/i.test(line)
+      ) {
+        currentBlockMethod = 'bch_vista';
+        currentAccountNumber = fanMatch ? fanMatch[1] : cfgCtaFan || 'Cuenta FAN BCH';
+      }
     } else if (/titular\/adicional|valor\s+cuota/i.test(line)) {
       currentBlockMethod = 'cmr_falabella';
       currentAccountNumber = 'CMR Falabella';
@@ -523,9 +585,9 @@ export function parseBankStatementText(rawText, fallbackYearMonth = '2026-10', d
       ? line.split(';')
       : line.includes('\t')
         ? line.split('\t')
-        : line.split(',');
+        : splitCommaRespectingQuotes(line);
 
-    parts = parts.map((p) => p.trim());
+    parts = parts.map((p) => p.replace(/^"(.*)"$/, '$1').trim());
 
     // Detectar fila de cabecera para mapear columnas de Cargo, Abono, Monto, Cuotas Pendientes, Valor Cuota y Saldo con precisión
     const lowerParts = parts.map((p) => stripAccents(p.toLowerCase()));
@@ -756,16 +818,33 @@ export function parseBankStatementText(rawText, fallbackYearMonth = '2026-10', d
   }
 
   // Vincular contexto cronológico (movimiento inmediatamente anterior y posterior en la misma cuenta)
+  const makeNeighborNode = (r) => {
+    if (!r) return null;
+    const sign = r.flow === 'in' ? '+' : '-';
+    const text = `${r.date}: ${r.description} (${sign}$${Number(r.amount).toLocaleString('es-CL')})`;
+    return {
+      date: r.date,
+      description: r.description,
+      amount: r.amount,
+      flow: r.flow,
+      text,
+      toString() {
+        return this.text;
+      }
+    };
+  };
   for (let idx = 0; idx < parsedRows.length; idx++) {
     const curr = parsedRows[idx];
-    const prevSameAcc = parsedRows[idx - 1] && parsedRows[idx - 1].accountNumber === curr.accountNumber
-      ? `${parsedRows[idx - 1].date}: ${parsedRows[idx - 1].description} ($${Number(parsedRows[idx - 1].amount).toLocaleString('es-CL')})`
-      : null;
-    const nextSameAcc = parsedRows[idx + 1] && parsedRows[idx + 1].accountNumber === curr.accountNumber
-      ? `${parsedRows[idx + 1].date}: ${parsedRows[idx + 1].description} ($${Number(parsedRows[idx + 1].amount).toLocaleString('es-CL')})`
-      : null;
-    curr.neighborBefore = prevSameAcc;
-    curr.neighborAfter = nextSameAcc;
+    const prevRow =
+      parsedRows[idx - 1] && parsedRows[idx - 1].accountNumber === curr.accountNumber
+        ? parsedRows[idx - 1]
+        : null;
+    const nextRow =
+      parsedRows[idx + 1] && parsedRows[idx + 1].accountNumber === curr.accountNumber
+        ? parsedRows[idx + 1]
+        : null;
+    curr.neighborBefore = makeNeighborNode(prevRow);
+    curr.neighborAfter = makeNeighborNode(nextRow);
   }
 
   return parsedRows;
@@ -958,7 +1037,7 @@ function inferSmartContextForIncomingAbono(row, allTransactions, learnedContacts
     };
   }
 
-  // 6.5. Sueldo o Retiro Base Vías SpA pagado en los últimos días del mes anterior (ej. 29/10 y 30/10 para financiar Noviembre)
+  // 6.5. Sueldo o Retiro Base societario pagado en los últimos días del mes anterior (ej. 29/10 y 30/10 para financiar Noviembre)
   if (row.isLatePrevMonthSalary) {
     const isViasBase = /vias\s+spa/i.test(lower);
     return {
@@ -968,12 +1047,12 @@ function inferSmartContextForIncomingAbono(row, allTransactions, learnedContacts
       extraBudgetPct: 0,
       extraTarget: 'proportional_unlocked',
       smartHint: isViasBase
-        ? `🏢 Retiro mensual Vías SpA de fin de mes anterior (${row.date}) detectado → Se imputa dentro de tu Ingreso Base de ${row.targetBudgetMonth || 'este mes'} ($2.800.000).`
-        : `💼 Sueldo de fin de mes anterior (${row.date}) detectado automáticamente → Se imputa como tu Ingreso Base de ${row.targetBudgetMonth || 'este mes'} (parte de tus $2.800.000).`
+        ? `🏢 Retiro mensual societario de fin de mes anterior (${row.date}) detectado → Se imputa dentro de tu Ingreso Base de ${row.targetBudgetMonth || 'este mes'}.`
+        : `💼 Sueldo de fin de mes anterior (${row.date}) detectado automáticamente → Se imputa como tu Ingreso Base de ${row.targetBudgetMonth || 'este mes'}.`
     };
   }
 
-  // 6.6. Abono de Vías SpA dentro del mes en curso (puede ser Retiro Base o Compra con Factura Vías SpA)
+  // 6.6. Abono societario dentro del mes en curso (puede ser Retiro Base o Compra con Factura)
   if (/vias\s+spa/i.test(lower)) {
     return {
       abonoAction: 'base_income',
@@ -983,19 +1062,19 @@ function inferSmartContextForIncomingAbono(row, allTransactions, learnedContacts
       extraTarget: 'proportional_unlocked',
       viasPaidSiblings: { gabriel: true, natalia: true, daniel: true },
       viasNetMode: 'income',
-      smartHint: '🏢 Abono Vías SpA → Cámbialo a "🧾 Factura Vías SpA (Liquidación Accionistas)" si es compra con factura para descontar el % de tus hermanos.'
+      smartHint: '🏢 Abono societario → Cámbialo a "🧾 Factura Sociedad (Liquidación Accionistas)" si es compra con factura para descontar el % de otros socios.'
     };
   }
 
-  // 6.7. Transferencia recibida de hermano accionista (Natalia, Gabriel o Daniel Santiagos) por cruce de facturas/utilidades
-  if (/natalia.*santiagos|gabriel.*santiagos|daniel.*santiagos/i.test(lower)) {
+  // 6.7. Transferencia recibida de socio familiar por cruce de facturas/utilidades
+  if (/(?:traspaso|transferencia|tef)\s+de\s*:?\s*(?:natalia|gabriel|daniel)\b/i.test(lower)) {
     return {
       abonoAction: 'income',
       abonoCategory: 'income',
       reimburseCategoryId: 'supermercado',
       extraBudgetPct: 20,
       extraTarget: 'proportional_unlocked',
-      smartHint: '🏢 Liquidación / Diferencia a tu favor de hermano accionista (Vías SpA) → Puedes elegir qué % va a Presupuestos No Fijos (🔓) y qué % a Ahorro Blindado (🛡️).'
+      smartHint: '🏢 Liquidación / Diferencia a tu favor de socio accionista → Puedes elegir qué % va a Presupuestos No Fijos (🔓) y qué % a Ahorro Blindado (🛡️).'
     };
   }
 
@@ -1010,7 +1089,7 @@ function inferSmartContextForIncomingAbono(row, allTransactions, learnedContacts
       reimburseCategoryId: 'supermercado',
       extraBudgetPct: 0,
       extraTarget: 'proportional_unlocked',
-      smartHint: '💼 Sueldo / Remuneración detectada → Se registra dentro de tu Ingreso Base del mes ($2.800.000).'
+      smartHint: '💼 Sueldo / Remuneración detectada → Se registra dentro de tu Ingreso Base del mes.'
     };
   }
 
@@ -1395,13 +1474,27 @@ export function reconcileStatementRows(
     }
   });
 
+  const ownCfgAccounts = options?.familyConfig?.ownBankAccounts || {};
+  const ownAccountTokens = [
+    ownCfgAccounts.ctaCte,
+    ownCfgAccounts.ctaCteDigits,
+    ownCfgAccounts.ctaFan,
+    ownCfgAccounts.ctaFanDigits,
+    ...statementRows.map((r) => r?.accountNumber).filter((a) => a && /\d{5}/.test(String(a)))
+  ].filter(Boolean);
+
   const analyzedRows = statementRows.map((rawRow) => {
     const flow = rawRow.flow || (isIncomingStatementDescription(rawRow.description) ? 'in' : 'out');
     const amount = cleanChileanAmount(rawRow.amount);
     const date = isValidStatementDate(rawRow.date) ? normalizeDateToISO(rawRow.date) : rawRow.date;
     const rowYearMonth = String(date || '').slice(0, 7);
     const dayOfMonth = Number(String(date || '').slice(8, 10) || 0);
-    const internalType = detectInternalOrCardPayment(rawRow.description, wifeName);
+    const internalType = detectInternalOrCardPayment(
+      rawRow.description,
+      wifeName,
+      ['mauricio', 'mismo titular'],
+      ownAccountTokens
+    );
 
     // Detectar sueldo pagado en los últimos días del mes anterior (días 24 al 31 de M-1)
     // para que financie el mes activo (ej. Sueldo del 29/10 -> imputado a Noviembre 2026)
@@ -1432,10 +1525,10 @@ export function reconcileStatementRows(
       fingerprint = `${fingerprint}_occ${occurrenceIndex}`;
     }
 
-    const baseAltFp = buildBankFingerprint(
+    const baseAltFp = buildLegacyRawFingerprint(
       date,
       amount,
-      normalizeBankDescription(rawRow.description),
+      rawRow.description,
       flow
     );
     const altFingerprint = occurrenceIndex > 1 ? `${baseAltFp}_occ${occurrenceIndex}` : baseAltFp;
@@ -1496,8 +1589,9 @@ export function reconcileStatementRows(
       const matchedIncoming = allTxs.find(
         (tx) =>
           !usedTxIds.has(tx.id) &&
-          ['income', 'reimbursement', 'loan_received', 'loan_collected', 'loan_collection', 'savings_withdrawal'].includes(tx.type) &&
-          Math.abs(Number(tx.amount) - row.amount) <= 1000 &&
+          ['income', 'base_income', 'reimbursement', 'loan_received', 'loan_collected', 'loan_collection', 'savings_withdrawal'].includes(tx.type) &&
+          (Math.abs(Number(tx.amount) - row.amount) <= 1000 ||
+            (Number(tx.grossInvoiceAmount || 0) > 0 && Math.abs(Number(tx.grossInvoiceAmount) - row.amount) <= 1000)) &&
           daysBetweenISO(tx.date, row.date) <= 5
       );
 
@@ -1580,20 +1674,27 @@ export function reconcileStatementRows(
       };
     }
 
-    // 1. Buscar coincidencia con Cuota CMR generada (ej. "CUOTA 02/03" o "Cuota 2/3")
+    // 1. Buscar coincidencia con Cuota CMR generada (ej. "CUOTA 02/03", "Cuota 2/3" o "(3 cuotas pend.)")
     const rawForCuota = `${row.rawDescription || ''} ${row.description || ''}`;
     const cuotaMatchRegex = rawForCuota.match(/(?:cuota\s*)?0?(\d{1,2})\s*(?:\/|de)\s*0?(\d{1,2})/i);
-    if (cuotaMatchRegex) {
-      const cuotaNum = parseInt(cuotaMatchRegex[1], 10);
-      const cuotaTotal = parseInt(cuotaMatchRegex[2], 10);
-      const installmentTx = allTxs.find(
-        (tx) =>
-          !usedTxIds.has(tx.id) &&
-          tx.type === 'expense' &&
-          Math.abs(Number(tx.amount) - row.amount) <= 600 &&
-          daysBetweenISO(tx.date, row.date) <= 20 &&
-          String(tx.note || '').includes(`Cuota ${cuotaNum}/${cuotaTotal}`)
-      );
+    const hasPendingCuotasMarker =
+      Number(row.pendingInstallmentsCount || 0) > 0 || /\(\d+\s*cuotas?\s*pend\.\)/i.test(rawForCuota);
+    if (cuotaMatchRegex || hasPendingCuotasMarker) {
+      const cuotaNum = cuotaMatchRegex ? parseInt(cuotaMatchRegex[1], 10) : null;
+      const cuotaTotal = cuotaMatchRegex ? parseInt(cuotaMatchRegex[2], 10) : null;
+      const installmentTx = allTxs.find((tx) => {
+        if (usedTxIds.has(tx.id) || tx.type !== 'expense') return false;
+        const tol = Math.max(600, Math.round(row.amount * 0.03));
+        if (Math.abs(Number(tx.amount) - row.amount) > tol) return false;
+        if (daysBetweenISO(tx.date, row.date) > 20) return false;
+        if (cuotaNum && cuotaTotal) {
+          return String(tx.note || '').includes(`Cuota ${cuotaNum}/${cuotaTotal}`);
+        }
+        return (
+          Number(tx.installmentsTotal || tx.installments || 1) > 1 ||
+          /Cuota\s+\d+\/\d+/i.test(String(tx.note || ''))
+        );
+      });
       if (installmentTx) {
         usedTxIds.add(installmentTx.id);
         return {
@@ -1609,16 +1710,100 @@ export function reconcileStatementRows(
       }
     }
 
-    // 2. Buscar coincidencia directa o monto redondeado en ventana de ±5 días (cubre ±4 días y cruces de fin de mes)
-    const directMatch = allTxs.find((tx) => {
-      if (usedTxIds.has(tx.id)) return false;
-      if (!['expense', 'loan_repaid', 'loan_given'].includes(tx.type)) return false;
-      const dayDiff = daysBetweenISO(tx.date, row.date);
-      if (dayDiff > 5) return false;
-      const amtDiff = Math.abs(Number(tx.amount) - row.amount);
-      const tolerance = Math.max(600, Math.round(row.amount * 0.04));
-      return amtDiff <= tolerance && (dayDiff <= 4 || amtDiff <= 600);
-    });
+    // 2. Buscar coincidencia con el total de una Boleta Dividida (Splits explícitos o implícitos en ±5 días)
+    // Se evalúa antes del fuzzy match individual salvo que exista un movimiento individual idéntico en fecha y monto exacto
+    const exactSingleSameDay = allTxs.find(
+      (tx) =>
+        !usedTxIds.has(tx.id) &&
+        !tx.splitGroupId &&
+        !tx.receiptGroupId &&
+        ['expense', 'loan_repaid', 'loan_given'].includes(tx.type) &&
+        tx.date === row.date &&
+        Math.round(Number(tx.amount || 0)) === row.amount
+    );
+
+    if (!exactSingleSameDay) {
+      let groupMatch = Object.values(receiptGroups).find(
+        (grp) =>
+          !usedGroupIds.has(grp.groupId) &&
+          grp.items.length >= 2 &&
+          grp.items.every((item) => !usedTxIds.has(item.id)) &&
+          Math.abs(grp.totalAmount - row.amount) <= 800 &&
+          daysBetweenISO(grp.date, row.date) <= 5
+      );
+
+      if (!groupMatch) {
+        groupMatch = findImplicitSplitGroup(row, allTxs, usedTxIds, 800);
+      }
+
+      if (groupMatch) {
+        usedGroupIds.add(groupMatch.groupId);
+        groupMatch.items.forEach((item) => usedTxIds.add(item.id));
+        linkSplitItemsForReconciliation(groupMatch.items, fingerprint, groupMatch.groupId);
+
+        return {
+          ...row,
+          status: 'matched_duplicate',
+          reconciliationStatus: 'already_registered',
+          isSplitMatch: true,
+          splitGroupId: groupMatch.groupId,
+          receiptGroupId: groupMatch.groupId,
+          matchedTx: groupMatch.items[0],
+          matchedTransactions: groupMatch.items,
+          matchedSplitIds: groupMatch.items.map((item) => item.id),
+          matchReason: `Coincide con compra dividida en ${groupMatch.items.length} partes del ${groupMatch.date} (Total $${groupMatch.totalAmount.toLocaleString('es-CL')})`,
+          suggestedCategoryId: groupMatch.items[0]?.categoryId || 'supermercado',
+          selectedToImport: false
+        };
+      }
+    }
+
+    // 3. Buscar coincidencia directa o monto redondeado en ventana de ±5 días ordenando por mejor candidato y validando medio de pago
+    const isPaymentMethodCompatible = (txPm, rowPm, dayDiff, amtDiff) => {
+      if (!txPm || !rowPm || txPm === rowPm) return true;
+      const bankMethods = new Set(['bch_ctacte', 'bch_vista']);
+      if (bankMethods.has(txPm) && bankMethods.has(rowPm)) return true;
+      // Si es el mismo día o ±1 día con el monto exacto (o diferencia <= $100), permitir cruce por si el usuario eligió otro botón al anotar rápido
+      if (dayDiff <= 1 && amtDiff <= 100) return true;
+      return false;
+    };
+
+    const rowNormTokens = stripAccents(String(row.normalizedMerchant || row.description || '').toLowerCase())
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 3);
+
+    const directCandidates = allTxs
+      .filter((tx) => {
+        if (usedTxIds.has(tx.id)) return false;
+        if (!['expense', 'loan_repaid', 'loan_given'].includes(tx.type)) return false;
+        const dayDiff = daysBetweenISO(tx.date, row.date);
+        if (dayDiff > 5) return false;
+        const amtDiff = Math.abs(Number(tx.amount) - row.amount);
+        const tolerance = Math.max(600, Math.round(row.amount * 0.04));
+        if (!(amtDiff <= tolerance && (dayDiff <= 4 || amtDiff <= 600))) return false;
+        return isPaymentMethodCompatible(tx.paymentMethod, row.paymentMethod, dayDiff, amtDiff);
+      })
+      .sort((a, b) => {
+        const amtDiffA = Math.abs(Number(a.amount) - row.amount);
+        const amtDiffB = Math.abs(Number(b.amount) - row.amount);
+        const dayDiffA = daysBetweenISO(a.date, row.date);
+        const dayDiffB = daysBetweenISO(b.date, row.date);
+        const pmBonusA = a.paymentMethod === row.paymentMethod ? 0 : 1;
+        const pmBonusB = b.paymentMethod === row.paymentMethod ? 0 : 1;
+        const noteA = stripAccents(String(`${a.note || ''} ${a.merchant || ''}`).toLowerCase());
+        const noteB = stripAccents(String(`${b.note || ''} ${b.merchant || ''}`).toLowerCase());
+        const textOverlapA = rowNormTokens.some((tok) => noteA.includes(tok)) ? 0 : 1;
+        const textOverlapB = rowNormTokens.some((tok) => noteB.includes(tok)) ? 0 : 1;
+
+        return (
+          textOverlapA - textOverlapB ||
+          amtDiffA - amtDiffB ||
+          dayDiffA - dayDiffB ||
+          pmBonusA - pmBonusB
+        );
+      });
+
+    const directMatch = exactSingleSameDay || directCandidates[0] || null;
 
     if (directMatch) {
       usedTxIds.add(directMatch.id);
@@ -1633,41 +1818,6 @@ export function reconcileStatementRows(
           ? `Coincide con "${directMatch.note}" anotado por $${Number(directMatch.amount).toLocaleString('es-CL')} el ${directMatch.date} (Ajustado al banco: $${row.amount.toLocaleString('es-CL')})`
           : `Coincide con "${directMatch.note || 'Gasto registrado'}" del ${directMatch.date} ($${Number(directMatch.amount).toLocaleString('es-CL')})`,
         suggestedCategoryId: directMatch.categoryId,
-        selectedToImport: false
-      };
-    }
-
-    // 3. Buscar coincidencia con el total de una Boleta Dividida (Splits explícitos o implícitos en ±5 días)
-    let groupMatch = Object.values(receiptGroups).find(
-      (grp) =>
-        !usedGroupIds.has(grp.groupId) &&
-        grp.items.length >= 2 &&
-        grp.items.every((item) => !usedTxIds.has(item.id)) &&
-        Math.abs(grp.totalAmount - row.amount) <= 800 &&
-        daysBetweenISO(grp.date, row.date) <= 5
-    );
-
-    if (!groupMatch) {
-      groupMatch = findImplicitSplitGroup(row, allTxs, usedTxIds, 800);
-    }
-
-    if (groupMatch) {
-      usedGroupIds.add(groupMatch.groupId);
-      groupMatch.items.forEach((item) => usedTxIds.add(item.id));
-      linkSplitItemsForReconciliation(groupMatch.items, fingerprint, groupMatch.groupId);
-
-      return {
-        ...row,
-        status: 'matched_duplicate',
-        reconciliationStatus: 'already_registered',
-        isSplitMatch: true,
-        splitGroupId: groupMatch.groupId,
-        receiptGroupId: groupMatch.groupId,
-        matchedTx: groupMatch.items[0],
-        matchedTransactions: groupMatch.items,
-        matchedSplitIds: groupMatch.items.map((item) => item.id),
-        matchReason: `Coincide con compra dividida en ${groupMatch.items.length} partes del ${groupMatch.date} (Total $${groupMatch.totalAmount.toLocaleString('es-CL')})`,
-        suggestedCategoryId: groupMatch.items[0]?.categoryId || 'supermercado',
         selectedToImport: false
       };
     }
@@ -1743,8 +1893,8 @@ export function reconcileStatementRows(
     };
   });
 
-  // Auto-detectar Facturas Vías SpA en el mes activo cuando existe devolución a hermanos accionistas
-  // (Gabriel 19,5%, Natalia 19,5%, Daniel 22% del Neto) o cuando ya hubo un retiro base mensual de Vías SpA
+  // Auto-detectar Facturas societarias en el mes activo cuando existe devolución a socios familiares
+  // o cuando ya hubo un retiro base mensual societario
   const hasLatePrevMonthViasBase = analyzedRows.some(
     (r) => r.flow === 'in' && r.isLatePrevMonthSalary && /vias\s+spa/i.test(stripAccents(String(r.description || '').toLowerCase()))
   );
@@ -1763,21 +1913,21 @@ export function reconcileStatementRows(
     const matchGabrielOut = analyzedRows.find(
       (r) =>
         r.flow === 'out' &&
-        /gabriel\s+santiagos|traspaso\s+a\s*:?\s*gabriel\b/i.test(stripAccents(String(r.description || '').toLowerCase())) &&
+        /(?:traspaso|transferencia|tef)\s+a\s*:?\s*gabriel\b|\bgabriel\b/i.test(stripAccents(String(r.description || '').toLowerCase())) &&
         Math.abs(r.amount - fullCalc.gabrielShare) <= 3500 &&
         daysBetweenISO(r.date, row.date) <= 10
     );
     const matchNataliaOut = analyzedRows.find(
       (r) =>
         r.flow === 'out' &&
-        /natalia.*santiagos|traspaso\s+a\s*:?\s*natalia\b/i.test(stripAccents(String(r.description || '').toLowerCase())) &&
+        /(?:traspaso|transferencia|tef)\s+a\s*:?\s*natalia\b|\bnatalia\b/i.test(stripAccents(String(r.description || '').toLowerCase())) &&
         Math.abs(r.amount - fullCalc.nataliaShare) <= 3500 &&
         daysBetweenISO(r.date, row.date) <= 10
     );
     const matchDanielOut = analyzedRows.find(
       (r) =>
         r.flow === 'out' &&
-        /daniel.*santiagos|traspaso\s+a\s*:?\s*daniel\b/i.test(stripAccents(String(r.description || '').toLowerCase())) &&
+        /(?:traspaso|transferencia|tef)\s+a\s*:?\s*daniel\b|\bdaniel\b/i.test(stripAccents(String(r.description || '').toLowerCase())) &&
         Math.abs(r.amount - fullCalc.danielShare) <= 3500 &&
         daysBetweenISO(r.date, row.date) <= 10
     );
@@ -1796,23 +1946,18 @@ export function reconcileStatementRows(
         : { gabriel: true, natalia: true, daniel: true };
       row.viasNetMode = 'income';
       row.smartHint =
-        '🧾 Factura Vías SpA detectada → Descuenta automáticamente el % Neto transferido a tus hermanos accionistas (Gabriel 19,5%, Natalia 19,5%, Daniel 22%) y neutraliza sus traspasos en cartola.';
+        '🧾 Factura societaria detectada → Descuenta automáticamente el % Neto transferido a los demás socios y neutraliza sus traspasos en cartola.';
     }
   });
 
-  syncViasSiblingPayoutRows(analyzedRows);
+  syncViasSiblingPayoutRows(analyzedRows, allTxs);
   return analyzedRows;
 }
 
 /**
- * Calcula el desglose exacto de una compra con Factura de Vías SpA según el pacto familiar:
- * - Quien compra se queda con el 100% del IVA (19%) + su % Neto (19,5%) + Papá (4,0%) + Mamá (15,5%) = IVA + 39% del Neto.
- * - A los 3 hermanos les corresponde sobre el Monto Neto (Bruto / 1,19):
- *   - Gabriel: 19,5% del Neto
- *   - Natalia: 19,5% del Neto
- *   - Daniel:  22,0% del Neto
- * - Permite activar/desactivar individualmente a quién se le transfirió efectivamente su parte
- *   y a quién se le retuvo/compensó (por cruce de facturas o deuda de retiros).
+ * Calcula el desglose de una liquidación de factura societaria según porcentajes de participación:
+ * - Permite activar/desactivar individualmente a quién se le transfirió su parte
+ *   y a quién se le retuvo/compensó.
  */
 export function calculateViasInvoiceSettlement(
   grossAmount,
@@ -1872,13 +2017,13 @@ export function calculateViasInvoiceSettlement(
 }
 
 /**
- * Sincroniza las filas de la cartola cuando hay una o más Facturas Vías SpA (`abonoAction === 'vias_invoice'`):
- * - Recalcula `row.viasSettlement` según los hermanos marcados como pagados (`row.viasPaidSiblings`).
- * - Busca en la misma cartola las transferencias salientes a Gabriel, Natalia y/o Daniel y las
- *   marca como `internal` (`vias_shareholder_payout`, ignoradas) si ese hermano está marcado como
+ * Sincroniza las filas de la cartola cuando hay una o más Facturas societarias (`abonoAction === 'vias_invoice'`):
+ * - Recalcula `row.viasSettlement` según los socios marcados como pagados (`row.viasPaidSiblings`).
+ * - Busca en la misma cartola las transferencias salientes correspondientes y las
+ *   marca como `internal` (`vias_shareholder_payout`, ignoradas) si ese socio está marcado como
  *   transferido, o las restaura si se desmarca.
  */
-export function syncViasSiblingPayoutRows(analyzedRows) {
+export function syncViasSiblingPayoutRows(analyzedRows, allHistoricalTxs = []) {
   if (!Array.isArray(analyzedRows)) return analyzedRows;
 
   // 1. Restaurar filas que habían sido marcadas previamente por este sincronizador automático
@@ -1891,45 +2036,37 @@ export function syncViasSiblingPayoutRows(analyzedRows) {
     }
   });
 
-  // 2. Recorrer todos los abonos configurados como Factura Vías SpA
-  analyzedRows.forEach((row) => {
-    if (!row || row.flow !== 'in') return;
-    if (!row.viasPaidSiblings || typeof row.viasPaidSiblings !== 'object') {
-      row.viasPaidSiblings = { gabriel: true, natalia: true, daniel: true };
-    }
-    row.viasSettlement = calculateViasInvoiceSettlement(row.amount, row.viasPaidSiblings);
-
-    if (row.abonoAction !== 'vias_invoice') return;
-
+  const applySiblingNeutralization = (settlement, refDate, paidSiblingsMap) => {
+    if (!settlement || !refDate) return;
     const siblingRules = [
       {
         key: 'gabriel',
-        name: 'Gabriel Santiagos (19,5% Neto)',
-        share: row.viasSettlement.gabrielShare,
-        regex: /gabriel\s+santiagos|traspaso\s+a\s*:?\s*gabriel\b/i
+        name: 'Socio Gabriel (19,5% Neto)',
+        share: settlement.gabrielShare,
+        regex: /(?:traspaso|transferencia|tef)\s+a\s*:?\s*gabriel\b|\bgabriel\b/i
       },
       {
         key: 'natalia',
-        name: 'Natalia Santiagos (19,5% Neto)',
-        share: row.viasSettlement.nataliaShare,
-        regex: /natalia.*santiagos|traspaso\s+a\s*:?\s*natalia\b/i
+        name: 'Socia Natalia (19,5% Neto)',
+        share: settlement.nataliaShare,
+        regex: /(?:traspaso|transferencia|tef)\s+a\s*:?\s*natalia\b|\bnatalia\b/i
       },
       {
         key: 'daniel',
-        name: 'Daniel Santiagos (22% Neto)',
-        share: row.viasSettlement.danielShare,
-        regex: /daniel.*santiagos|traspaso\s+a\s*:?\s*daniel\b/i
+        name: 'Socio Daniel (22% Neto)',
+        share: settlement.danielShare,
+        regex: /(?:traspaso|transferencia|tef)\s+a\s*:?\s*daniel\b|\bdaniel\b/i
       }
     ];
 
     siblingRules.forEach((sib) => {
-      if (!row.viasPaidSiblings[sib.key]) return;
+      if (!paidSiblingsMap || !paidSiblingsMap[sib.key]) return;
       const targetOut = analyzedRows.find((r) => {
         if (!r || r.flow !== 'out' || r.autoLinkedByViasInvoice) return false;
         const desc = stripAccents(String(r.description || '').toLowerCase());
         if (!sib.regex.test(desc)) return false;
         const diff = Math.abs(Number(r.amount || 0) - sib.share);
-        return diff <= Math.max(5000, Math.round(sib.share * 0.05)) && daysBetweenISO(r.date, row.date) <= 12;
+        return diff <= Math.max(5000, Math.round(sib.share * 0.05)) && daysBetweenISO(r.date, refDate) <= 12;
       });
 
       if (targetOut) {
@@ -1937,10 +2074,46 @@ export function syncViasSiblingPayoutRows(analyzedRows) {
         targetOut.internalType = 'vias_shareholder_payout';
         targetOut.autoLinkedByViasInvoice = true;
         targetOut.selectedToImport = false;
-        targetOut.smartHint = `🔄 Devolución a ${sib.name} por Factura Vías SpA del ${row.date} → Ya descontado del ingreso bruto de la factura (No suma como gasto).`;
+        targetOut.smartHint = `🔄 Devolución a ${sib.name} por liquidación de factura del ${refDate} → Ya descontado del monto bruto (No suma como gasto).`;
       }
     });
+  };
+
+  // 2. Recorrer todos los abonos configurados como Factura societaria en la cartola actual
+  analyzedRows.forEach((row) => {
+    if (!row || row.flow !== 'in') return;
+    if (!row.viasPaidSiblings || typeof row.viasPaidSiblings !== 'object') {
+      row.viasPaidSiblings = { gabriel: true, natalia: true, daniel: true };
+    }
+    const grossForVias =
+      row.matchedTx && Number(row.matchedTx.grossInvoiceAmount || 0) > 0
+        ? Number(row.matchedTx.grossInvoiceAmount)
+        : row.amount;
+    row.viasSettlement = calculateViasInvoiceSettlement(grossForVias, row.viasPaidSiblings);
+
+    const isAlreadyReconciledViasInvoice =
+      row.status === 'matched_duplicate' &&
+      row.matchedTx &&
+      (Number(row.matchedTx.grossInvoiceAmount || 0) > 0 ||
+        /factura\s+v[ií]as\s+spa/i.test(String(row.matchedTx.note || '')));
+
+    if (row.abonoAction !== 'vias_invoice' && !isAlreadyReconciledViasInvoice) return;
+    applySiblingNeutralization(row.viasSettlement, row.date, row.viasPaidSiblings);
   });
+
+  // 3. Considerar facturas Vías SpA ya importadas previamente en el historial (por ej. al subir una segunda cartola)
+  if (Array.isArray(allHistoricalTxs)) {
+    allHistoricalTxs.forEach((tx) => {
+      if (!tx || (tx.type !== 'income' && tx.type !== 'reimbursement')) return;
+      const gross = Number(tx.grossInvoiceAmount || 0);
+      if (gross <= 0 && !/factura\s+v[ií]as\s+spa/i.test(String(tx.note || ''))) return;
+      const effectiveGross = gross > 0 ? gross : Number(tx.amount || 0);
+      if (effectiveGross <= 0) return;
+      const paidMap = tx.viasPaidSiblings || { gabriel: true, natalia: true, daniel: true };
+      const settlement = calculateViasInvoiceSettlement(effectiveGross, paidMap);
+      applySiblingNeutralization(settlement, tx.date, paidMap);
+    });
+  }
 
   return analyzedRows;
 }

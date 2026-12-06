@@ -19,13 +19,25 @@ Haz doble clic sobre **`Iniciar_Finanzas_Familiar.command`** (o ejecuta `./Inici
 - Detecta automáticamente la IP WiFi local de tu Mac (`en0`/`en1`).
 - Abre el navegador en `http://localhost:8090` y levanta `python3 server.py`.
 
-### 📱 Instalación como App Nativa (PWA) en los iPhones de Mauricio y Marie
-1. Con el servidor encendido (o desde GitHub Pages), abre Safari en el iPhone o apunta la cámara al **código QR** de la pestaña **`☁️ iPhone & IA`**.
-2. En el menú inferior de Safari, toca **Compartir → "Agregar a pantalla de inicio"**.
-3. La app se abrirá a pantalla completa (`viewport-fit=cover`, soporte para Dynamic Island / FaceID, modo oscuro OLED y Service Worker `v9` con caché inteligente offline).
-4. Mantén presionado el ícono de la app en la pantalla de inicio para acceder a los **Accesos Rápidos (Shortcuts)**:
-   - **⚡ Registrar Gasto Rápido**
-   - **🔍 Conciliar Cartola**
+### 📱 Instalación como App Independiente (PWA) en Escritorio (Mac / Windows) e iPhone
+La aplicación incluye íconos nativos PNG/SVG (`assets/icons/`), `manifest.json` con accesos rápidos (*shortcuts*), modo standalone, botón **📲 Instalar App** en la barra superior y **SheetJS local** (`vendor/xlsx-0.20.3.full.min.js`) para operar **100% sin internet** (incluso exportando Excel).
+
+#### En iPhone (Mauricio y Marie)
+1. Abre la URL pública (`https://msantiagos.github.io/finanzas-familiar/`) o el **Link Mágico** desde **Safari** en el iPhone.
+2. Toca **Compartir → "Agregar a pantalla de inicio" → Agregar**.
+3. Se abre a pantalla completa (`viewport-fit=cover`, soporte Dynamic Island, modo oscuro OLED y caché offline `v24`).
+
+#### En Mac (Escritorio)
+- **Con Safari (macOS Sonoma+):** Abre la app en Safari y ve a **Archivo → Agregar al Dock…** (queda instalada como aplicación independiente en tu Dock y Spotlight).
+- **Con Chrome / Edge:** Haz clic en el botón **📲 Instalar App** en la esquina superior derecha (o en el ícono de instalar de la barra de direcciones).
+
+#### En Windows (Escritorio)
+- Abre la app en **Google Chrome** o **Microsoft Edge** y haz clic en **📲 Instalar App** en la barra superior (o en el ícono de la barra de direcciones).
+- Queda como aplicación independiente con ventana propia, ícono en la Barra de Tareas / Menú Inicio, atajos de teclado (`Alt+1` a `Alt+5`) y **Accesos Rápidos (clic derecho en el ícono)**:
+  - **⚡ Registrar Gasto Rápido**
+  - **🔍 Conciliar Cartola**
+  - **🚦 Presupuestos y Escudo CMR**
+  - **🏠 Cuentas Fijas**
 
 ---
 

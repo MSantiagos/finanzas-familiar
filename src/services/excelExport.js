@@ -27,6 +27,20 @@ export function formatInstallmentBadge(tx) {
 }
 
 /**
+ * Previene inyección de fórmulas (CSV/Excel/Google Sheets Formula Injection)
+ * prefijando con apóstrofo cualquier texto que comience con =, +, -, @, tab o retorno de carro.
+ */
+export function sanitizeSpreadsheetText(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  const str = String(value);
+  if (/^[\s]*[=+\-@]|^[\t\r]/.test(str)) {
+    return `'${str}`;
+  }
+  return str;
+}
+
+/**
  * Extrae el nombre limpio de la persona o contacto desde un movimiento de préstamo.
  */
 export function extractLoanContactName(txOrNote) {
@@ -42,7 +56,7 @@ export function extractLoanContactName(txOrNote) {
 
   let cleaned = String(txOrNote)
     .replace(
-      /^(pago:|traspaso a:|traspaso de:|tef a:|transferencia a:|transferencia de:|pr[eé]stamo de:|pr[eé]stamo a:|devoluci[oó]n a:|devoluci[oó]n de:|cobro a:|cobro de:)\s*/i,
+      /^(pago:|traspaso a:|traspaso de:|tef a:|tef de:|transferencia a:|transferencia de:|pr[eé]stamo de:|pr[eé]stamo a:|devoluci[oó]n a:|devoluci[oó]n de:|cobro a:|cobro de:)\s*/i,
       ''
     )
     .replace(/\(conciliado.*?\)/gi, '')
@@ -95,21 +109,30 @@ export function buildExcelWorkbookData(state = {}, activeYearMonth = '2026-10') 
   };
 
   const allTxs = Array.isArray(state.transactions) ? state.transactions : [];
-  const monthTxs = allTxs.filter((t) => String(t?.date || '').startsWith(activeYearMonth));
+  const resolveYm = (t) => String(t?.budgetMonth || t?.date || '').slice(0, 7);
+  const monthTxs = allTxs.filter((t) => resolveYm(t) === activeYearMonth);
 
   // Calcular totales del mes y acumulados para Escudo CMR, Cuenta Mujer y Reembolsos
   let totalRealIncome = 0;
+  let baseRealIncome = 0;
+  let hasBaseIncomeParts = false;
+  let extraIncomeTotal = 0;
+  let extraIncomeToSavings = 0;
   let totalGrossExpenses = 0;
   let totalReimbursements = 0;
-  let cmrSpentThisMonth = 0;
+  let cmrGrossThisMonth = 0;
+  let cmrReimbThisMonth = 0;
   let cmrPaidThisMonth = 0;
   let transferredToWife = 0;
-  let spentByWifeAccount = 0;
+  let wifeGrossThisMonth = 0;
+  let wifeReimbThisMonth = 0;
 
   let cmrPrevMonthsSpent = 0;
+  let cmrPrevMonthsReimb = 0;
   let cmrPrevMonthsPaid = 0;
   let wifePrevMonthsTransferred = 0;
   let wifePrevMonthsSpent = 0;
+  let wifePrevMonthsReimb = 0;
 
   const grossSpentByCategory = {};
   const reimbursedByCategory = {};
@@ -126,22 +149,26 @@ export function buildExcelWorkbookData(state = {}, activeYearMonth = '2026-10') 
 
   allTxs.forEach((tx) => {
     const amt = Math.max(0, Math.round(Number(tx?.amount || 0)));
-    const txYm = String(tx?.date || '').slice(0, 7);
+    const txYm = resolveYm(tx);
     const isStrictlyBeforeMonth = txYm && txYm < activeYearMonth;
 
     if (isStrictlyBeforeMonth) {
-      if (tx.type === 'expense' && tx.paymentMethod === 'cmr_falabella') {
+      if ((tx.type === 'expense' || tx.type === 'loan_given') && tx.paymentMethod === 'cmr_falabella') {
         cmrPrevMonthsSpent += amt;
+      } else if (tx.type === 'reimbursement' && tx.paymentMethod === 'cmr_falabella') {
+        cmrPrevMonthsReimb += amt;
       } else if (tx.type === 'cmr_payment') {
         cmrPrevMonthsPaid += amt;
       } else if (tx.type === 'transfer_wife') {
         wifePrevMonthsTransferred += amt;
-      } else if (tx.type === 'expense' && tx.paymentMethod === 'cuenta_mujer') {
+      } else if ((tx.type === 'expense' || tx.type === 'loan_given') && tx.paymentMethod === 'cuenta_mujer') {
         wifePrevMonthsSpent += amt;
+      } else if (tx.type === 'reimbursement' && tx.paymentMethod === 'cuenta_mujer') {
+        wifePrevMonthsReimb += amt;
       }
     }
 
-    if (['loan_received', 'loan_repaid', 'loan_given', 'loan_collected'].includes(tx?.type)) {
+    if (['loan_received', 'loan_repaid', 'loan_given', 'loan_collected', 'loan_collection'].includes(tx?.type)) {
       const personName = extractLoanContactName(tx);
       const personKey = personName.toLowerCase();
       if (!loansPersonMap[personKey]) {
@@ -162,27 +189,65 @@ export function buildExcelWorkbookData(state = {}, activeYearMonth = '2026-10') 
       if (tx.type === 'loan_received') entry.loanReceived += amt;
       if (tx.type === 'loan_repaid') entry.loanRepaid += amt;
       if (tx.type === 'loan_given') entry.loanGiven += amt;
-      if (tx.type === 'loan_collected') entry.loanCollected += amt;
+      if (tx.type === 'loan_collected' || tx.type === 'loan_collection') entry.loanCollected += amt;
     }
   });
 
   monthTxs.forEach((tx) => {
     const amt = Math.max(0, Math.round(Number(tx?.amount || 0)));
-    if (tx.type === 'income') {
+    if (tx.type === 'income' || tx.type === 'base_income') {
       totalRealIncome += amt;
+      if (tx.type !== 'base_income' && (tx.isExtraIncome || tx.extraIncomeMode)) {
+        extraIncomeTotal += amt;
+        const mode = tx.extraIncomeMode || 'savings';
+        const hasCustomPct = typeof tx.extraBudgetPct === 'number' && !Number.isNaN(tx.extraBudgetPct);
+        const budgetPct = hasCustomPct
+          ? Math.max(0, Math.min(100, Math.round(Number(tx.extraBudgetPct))))
+          : mode === 'savings'
+            ? 0
+            : 100;
+        const toBudgetAmt =
+          typeof tx.extraToBudgetAmount === 'number' && !Number.isNaN(tx.extraToBudgetAmount)
+            ? Math.max(0, Math.min(amt, Math.round(Number(tx.extraToBudgetAmount))))
+            : Math.round((amt * budgetPct) / 100);
+        extraIncomeToSavings += Math.max(0, amt - toBudgetAmt);
+      } else {
+        baseRealIncome += amt;
+        if (
+          tx.type === 'base_income' ||
+          tx.isBaseIncomePart ||
+          tx.categoryId === 'sueldo_base' ||
+          tx.categoryId === 'ingreso_sueldo'
+        ) {
+          hasBaseIncomeParts = true;
+        }
+      }
     } else if (tx.type === 'expense') {
       totalGrossExpenses += amt;
       grossSpentByCategory[tx.categoryId] = (grossSpentByCategory[tx.categoryId] || 0) + amt;
       if (tx.paymentMethod === 'cmr_falabella') {
-        cmrSpentThisMonth += amt;
+        cmrGrossThisMonth += amt;
       }
       if (tx.paymentMethod === 'cuenta_mujer') {
-        spentByWifeAccount += amt;
+        wifeGrossThisMonth += amt;
+      }
+    } else if (tx.type === 'loan_given') {
+      if (tx.paymentMethod === 'cmr_falabella') {
+        cmrGrossThisMonth += amt;
+      }
+      if (tx.paymentMethod === 'cuenta_mujer') {
+        wifeGrossThisMonth += amt;
       }
     } else if (tx.type === 'reimbursement') {
       totalReimbursements += amt;
       if (tx.categoryId) {
         reimbursedByCategory[tx.categoryId] = (reimbursedByCategory[tx.categoryId] || 0) + amt;
+      }
+      if (tx.paymentMethod === 'cmr_falabella') {
+        cmrReimbThisMonth += amt;
+      }
+      if (tx.paymentMethod === 'cuenta_mujer') {
+        wifeReimbThisMonth += amt;
       }
     } else if (tx.type === 'transfer_wife') {
       transferredToWife += amt;
@@ -190,6 +255,9 @@ export function buildExcelWorkbookData(state = {}, activeYearMonth = '2026-10') 
       cmrPaidThisMonth += amt;
     }
   });
+
+  const cmrSpentThisMonth = Math.max(0, cmrGrossThisMonth - cmrReimbThisMonth);
+  const spentByWifeAccount = Math.max(0, wifeGrossThisMonth - wifeReimbThisMonth);
 
   let totalNetCategorySum = 0;
   const categoryBreakdown = categories.map((cat) => {
@@ -220,17 +288,31 @@ export function buildExcelWorkbookData(state = {}, activeYearMonth = '2026-10') 
   });
 
   const totalNetExpenses = Math.max(0, totalGrossExpenses - totalReimbursements);
-  const effectiveIncome = Number(totalRealIncome || monthConfig.incomeTarget || 2350000);
-  const savingsGoal = Number(monthConfig.savingsGoal || 250000);
+  const incomeTarget = Number(monthConfig.incomeTarget || state.familyConfig?.monthlyIncomeTarget || 2350000);
+  const baseSavingsGoal = Number(monthConfig.savingsGoal || state.familyConfig?.monthlySavingsGoal || 250000);
+  const baseEffectiveIncome = hasBaseIncomeParts
+    ? Math.max(incomeTarget, baseRealIncome)
+    : baseRealIncome > 0
+      ? baseRealIncome
+      : incomeTarget;
+  const effectiveIncome =
+    extraIncomeTotal > 0 || hasBaseIncomeParts
+      ? baseEffectiveIncome + extraIncomeTotal
+      : totalRealIncome > 0
+        ? totalRealIncome
+        : incomeTarget;
+  const savingsGoal = baseSavingsGoal + extraIncomeToSavings;
   const availableReal = effectiveIncome - savingsGoal - totalNetExpenses;
 
-  const cmrCarryoverPrev = Math.max(0, cmrPrevMonthsSpent - cmrPrevMonthsPaid);
+  const cmrNetPrevSpent = Math.max(0, cmrPrevMonthsSpent - cmrPrevMonthsReimb);
+  const cmrCarryoverPrev = Math.max(0, cmrNetPrevSpent - cmrPrevMonthsPaid);
   const cmrReserveRequired = Math.max(
     0,
     cmrCarryoverPrev + cmrSpentThisMonth - cmrPaidThisMonth
   );
 
-  const wifeCarryoverPrev = wifePrevMonthsTransferred - wifePrevMonthsSpent;
+  const wifeNetPrevSpent = Math.max(0, wifePrevMonthsSpent - wifePrevMonthsReimb);
+  const wifeCarryoverPrev = wifePrevMonthsTransferred - wifeNetPrevSpent;
   const wifeBalanceThisMonth = transferredToWife - spentByWifeAccount;
   const wifeBalanceCumulative = wifeCarryoverPrev + wifeBalanceThisMonth;
 
@@ -299,8 +381,8 @@ export function buildExcelWorkbookData(state = {}, activeYearMonth = '2026-10') 
     ],
     [
       'Fondo Familiar Disponible en Cuenta de Marie',
-      wifeBalanceThisMonth,
-      'Fondo familiar disponible en la cuenta de Marie para próximas compras del hogar'
+      wifeBalanceCumulative,
+      'Fondo familiar disponible acumulado en la cuenta de Marie para próximas compras del hogar'
     ],
     [],
     [
@@ -377,13 +459,13 @@ export function buildExcelWorkbookData(state = {}, activeYearMonth = '2026-10') 
           : state.familyConfig?.husbandName || 'Él';
 
       txRows.push([
-        tx.date,
-        tipoLabel,
-        catLabel,
-        noteWithInstallment,
+        sanitizeSpreadsheetText(tx.date),
+        sanitizeSpreadsheetText(tipoLabel),
+        sanitizeSpreadsheetText(catLabel),
+        sanitizeSpreadsheetText(noteWithInstallment),
         Number(tx.amount || 0),
-        paymentMap[tx.paymentMethod] || tx.paymentMethod || 'Banco / Interno',
-        authorLabel,
+        sanitizeSpreadsheetText(paymentMap[tx.paymentMethod] || tx.paymentMethod || 'Banco / Interno'),
+        sanitizeSpreadsheetText(authorLabel),
         tx.reconciled ? 'Sí (Verificado)' : 'Pendiente'
       ]);
     });
@@ -403,10 +485,10 @@ export function buildExcelWorkbookData(state = {}, activeYearMonth = '2026-10') 
   (state.fixedTemplates || []).forEach((tpl) => {
     const paidTx = monthTxs.find((t) => t.fixedTemplateId === tpl.id);
     fixedRows.push([
-      tpl.name,
+      sanitizeSpreadsheetText(tpl.name),
       Number(tpl.estimatedAmount || 0),
       `Día ${tpl.dayOfMonth || 5}`,
-      paymentMap[tpl.defaultPaymentMethod] || tpl.defaultPaymentMethod,
+      sanitizeSpreadsheetText(paymentMap[tpl.defaultPaymentMethod] || tpl.defaultPaymentMethod),
       paidTx ? 'PAGADO' : 'PENDIENTE',
       paidTx ? Number(paidTx.amount) : 0
     ]);
@@ -564,13 +646,13 @@ export function buildExcelWorkbookData(state = {}, activeYearMonth = '2026-10') 
   } else {
     loansByPerson.forEach((p) => {
       shieldAndLoansRows.push([
-        p.person,
+        sanitizeSpreadsheetText(p.person),
         p.loanReceived,
         p.loanRepaid,
         p.loanGiven,
         p.loanCollected,
         p.netBalance,
-        p.statusLabel
+        sanitizeSpreadsheetText(p.statusLabel)
       ]);
     });
   }

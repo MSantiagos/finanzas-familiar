@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Finanzas Familiar">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#172554"/>
+      <stop offset="100%" stop-color="#0b1324"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="32%" r="58%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="60%" stop-color="#10b981" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="shieldGrad" x1="15%" y1="10%" x2="85%" y2="92%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="48%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="shieldRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#6ee7b7" stop-opacity="0.45"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect width="512" height="512" rx="112" fill="url(#glow)"/>
+  <path d="M256 82 L390 132 C394 133.5 397 137.5 397 142 L397 248 C397 338 334 398 261 428 C257.8 429.3 254.2 429.3 251 428 C178 398 115 338 115 248 L115 142 C115 137.5 118 133.5 122 132 Z" fill="url(#shieldGrad)" stroke="url(#shieldRim)" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M256 108 L368 150 L368 246 C368 320 317 371 256 398 C195 371 144 320 144 246 L144 150 Z" fill="#0f172a" fill-opacity="0.22"/>
+  <path d="M192 258 L236 302 L326 206" fill="none" stroke="#ffffff" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

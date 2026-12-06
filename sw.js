@@ -1,9 +1,16 @@
-const CACHE_NAME = 'finanzas-familiar-v23';
+const CACHE_NAME = 'finanzas-familiar-v24';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
   './manifest.json',
+  './vendor/xlsx-0.20.3.full.min.js',
+  './assets/icons/icon.svg',
+  './assets/icons/icon-32.png',
+  './assets/icons/icon-192.png',
+  './assets/icons/icon-512.png',
+  './assets/icons/icon-maskable-512.png',
+  './assets/icons/apple-touch-icon-180.png',
   './src/app.js',
   './src/domain/financialEngine.js',
   './src/data/defaults.js',
@@ -34,6 +41,12 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+self.addEventListener('message', (event) => {
+  if (event?.data?.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
+
 // Network-First: siempre intenta traer la versión más reciente y usa caché solo si no hay conexión
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
@@ -45,21 +58,25 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Crítico: jamás interceptar rutas de sincronización CRDT (/api/) ni llamadas externas a Google Sheets o Gemini API
+  // Crítico: jamás interceptar rutas de sincronización CRDT (/api/) ni llamadas externas a Google Sheets, Gemini o ESM CDNs
   if (url.pathname.startsWith('/api/')) return;
   if (
     url.pathname.includes('/api/') ||
     url.hostname.includes('script.google.com') ||
     url.hostname.includes('script.googleusercontent.com') ||
-    url.hostname.includes('googleapis.com')
+    url.hostname.includes('googleapis.com') ||
+    url.hostname.includes('esm.sh')
   ) {
     return;
   }
 
+  // Solo cachear recursos del mismo origen
+  if (url.origin !== self.location.origin) return;
+
   event.respondWith(
     fetch(event.request)
       .then((response) => {
-        if (response && response.ok) {
+        if (response && response.ok && response.type === 'basic') {
           const copy = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
         }
@@ -69,7 +86,10 @@ self.addEventListener('fetch', (event) => {
         const matched = await caches.match(event.request, { ignoreSearch: true });
         if (matched) return matched;
         if (event.request.mode === 'navigate') {
-          return caches.match('./index.html', { ignoreSearch: true });
+          return (
+            (await caches.match('./index.html', { ignoreSearch: true })) ||
+            (await caches.match('./', { ignoreSearch: true }))
+          );
         }
         return undefined;
       })

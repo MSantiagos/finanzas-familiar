@@ -1,12 +1,13 @@
 import {
   PAYMENT_METHODS,
   SAMPLE_BANK_STATEMENT_TEXT
-} from './data/defaults.js?v=23';
+} from './data/defaults.js?v=24';
 import {
   loadState,
   saveState,
   loadUserPrefs,
   saveUserPrefs,
+  clearDemoTransactions,
   ensureMonthBudget,
   getCurrentYearMonth,
   getTodayISO,
@@ -17,7 +18,7 @@ import {
   setupAutoOnlineSync,
   exportStateToJsonString,
   importStateFromJsonString
-} from './services/storage.js?v=23';
+} from './services/storage.js?v=24';
 import {
   parseBankStatementText,
   reconcileStatementRows,
@@ -27,19 +28,19 @@ import {
   formatLiveCLPInput,
   normalizeContactKey,
   extractContactDisplayName
-} from './services/reconciler.js?v=23';
+} from './services/reconciler.js?v=24';
 import {
   scanReceiptWithGemini,
   classifyStatementRowsWithGemini,
   getDemoScannedReceipt,
   generateMonthlyFamilyAuditWithGemini
-} from './services/geminiScanner.js?v=23';
-import { exportStateToExcel } from './services/excelExport.js?v=23';
+} from './services/geminiScanner.js?v=24';
+import { exportStateToExcel } from './services/excelExport.js?v=24';
 import {
   parseQuickNaturalExpense,
   buildInstallmentTransactions,
   getQuickPresetsForAuthor
-} from './services/smartInput.js?v=23';
+} from './services/smartInput.js?v=24';
 import {
   resolveTxBudgetMonth,
   calculateMonthlyFinancialSummary,
@@ -53,21 +54,32 @@ import {
   calculateMultiMonthComparison,
   clonePreviousMonthBudget,
   distributeBudgetProportionally,
+  getMonthExtraBudgetDeltasMap,
   getAnnualSubscriptionsForMonth,
   applyDynamicAnnualSubscriptionsToMonthBudget,
   buildCoupleWhatsAppMessages
-} from './domain/financialEngine.js?v=23';
+} from './domain/financialEngine.js?v=24';
 
 // Estado global en memoria de la aplicación
 let appState = loadState();
 let userPrefs = loadUserPrefs();
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 function extractWebhookUrl(rawInput) {
   const trimmed = String(rawInput || '').trim();
   if (!trimmed) return '';
   try {
     const parsed = new URL(trimmed);
-    const embeddedSync = parsed.searchParams.get('sync');
+    const hashParams = new URLSearchParams(String(parsed.hash || '').replace(/^#/, ''));
+    const embeddedSync = hashParams.get('sync') || parsed.searchParams.get('sync');
     if (embeddedSync && embeddedSync.startsWith('https://script.google.com/')) {
       return embeddedSync.trim();
     }
@@ -77,26 +89,51 @@ function extractWebhookUrl(rawInput) {
 
 function applyMagicLinkFromUrl() {
   try {
-    const params = new URLSearchParams(window.location.search);
-    const syncParam = extractWebhookUrl(params.get('sync') || '');
-    const geminiParam = (params.get('gemini') || '').trim();
-    const authorParam = (params.get('author') || params.get('user') || '').trim().toLowerCase();
+    const hashRaw = String(window.location.hash || '').replace(/^#/, '');
+    const searchRaw = String(window.location.search || '').replace(/^\?/, '');
+    if (!hashRaw && !searchRaw) return;
+
+    const hashParams = new URLSearchParams(hashRaw);
+    const searchParams = new URLSearchParams(searchRaw);
+    const getParam = (key) => hashParams.get(key) || searchParams.get(key) || '';
+
+    const syncParam = extractWebhookUrl(getParam('sync'));
+    const geminiParam = getParam('gemini').trim();
+    const pinParam = getParam('pin').trim();
+    const authorParam = (getParam('author') || getParam('user')).trim().toLowerCase();
 
     let prefsChanged = false;
     let stateChanged = false;
+    const nowISO = new Date().toISOString();
 
     if (syncParam && syncParam.startsWith('https://script.google.com/')) {
-      userPrefs.googleSheetsWebhookUrl = syncParam;
-      if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
-      appState.sharedIntegrations.googleSheetsWebhookUrl = syncParam;
-      prefsChanged = true;
-      stateChanged = true;
+      const existingUrl =
+        userPrefs.googleSheetsWebhookUrl || appState.sharedIntegrations?.googleSheetsWebhookUrl || '';
+      const shouldApplySync =
+        !existingUrl ||
+        existingUrl === syncParam ||
+        window.confirm('¿Deseas actualizar la URL de sincronización de Google Sheets con la del Link Mágico?');
+      if (shouldApplySync) {
+        userPrefs.googleSheetsWebhookUrl = syncParam;
+        if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
+        appState.sharedIntegrations.googleSheetsWebhookUrl = syncParam;
+        prefsChanged = true;
+        stateChanged = true;
+      }
     }
 
     if (geminiParam) {
       userPrefs.geminiApiKey = geminiParam;
       if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
       appState.sharedIntegrations.geminiApiKey = geminiParam;
+      prefsChanged = true;
+      stateChanged = true;
+    }
+
+    if (pinParam) {
+      userPrefs.syncPin = pinParam;
+      if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
+      appState.sharedIntegrations.syncPin = pinParam;
       prefsChanged = true;
       stateChanged = true;
     }
@@ -111,8 +148,16 @@ function applyMagicLinkFromUrl() {
       prefsChanged = true;
     }
 
+    if (stateChanged && appState.sharedIntegrations) {
+      appState.sharedIntegrations.updatedAt = nowISO;
+    }
     if (prefsChanged) saveUserPrefs(userPrefs);
     if (stateChanged) saveState(appState, { skipCloudSync: true, skipLocalServerSync: true });
+
+    // Limpiar de inmediato credenciales de la barra de direcciones e historial
+    if (syncParam || geminiParam || pinParam || authorParam) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
   } catch (e) {
     console.warn('No se pudo leer parámetros del Link Mágico:', e);
   }
@@ -130,21 +175,102 @@ function getPublicOnlineBaseUrl() {
 function buildMagicInstallLink(targetAuthor = 'ella') {
   const baseUrl = getPublicOnlineBaseUrl();
   const url = new URL(baseUrl);
-  url.searchParams.set('author', targetAuthor === 'ella' ? 'ella' : 'el');
+  const hashParams = new URLSearchParams();
+  hashParams.set('author', targetAuthor === 'ella' ? 'ella' : 'el');
   const webhook =
     userPrefs.googleSheetsWebhookUrl || appState.sharedIntegrations?.googleSheetsWebhookUrl || '';
   const geminiKey =
     userPrefs.geminiApiKey || appState.sharedIntegrations?.geminiApiKey || '';
-  if (webhook) url.searchParams.set('sync', webhook);
-  if (geminiKey) url.searchParams.set('gemini', geminiKey);
+  const syncPin =
+    userPrefs.syncPin || appState.sharedIntegrations?.syncPin || '';
+  if (webhook) hashParams.set('sync', webhook);
+  if (geminiKey) hashParams.set('gemini', geminiKey);
+  if (syncPin) hashParams.set('pin', syncPin);
+  url.hash = hashParams.toString();
   return url.toString();
 }
 let activeTab = 'register'; // 'register' | 'budget' | 'fixed' | 'reconcile' | 'cloud'
 let registerMode = 'quick'; // 'quick' | 'split' | 'internal'
 let internalSubTab = 'wife'; // 'wife' | 'cmr' | 'income' | 'loans'
 let activeYearMonth = getCurrentYearMonth();
-let detectedLocalIp = '192.168.100.84';
+let detectedLocalIp = window.location.hostname || 'localhost';
 let pendingSyncRender = false;
+
+// Estado PWA (Escritorio Mac/Windows + iPhone Standalone + Conexión Offline)
+let deferredInstallPrompt = null;
+let isInstallGuideModalOpen = false;
+let isAppOnline = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+
+function isRunningAsInstalledApp() {
+  try {
+    const standaloneMedia =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      (window.matchMedia('(display-mode: standalone)').matches ||
+        window.matchMedia('(display-mode: minimal-ui)').matches ||
+        window.matchMedia('(display-mode: window-controls-overlay)').matches);
+    const iosStandalone = typeof window !== 'undefined' && window.navigator?.standalone === true;
+    return Boolean(standaloneMedia || iosStandalone);
+  } catch {
+    return false;
+  }
+}
+
+function detectDevicePlatform() {
+  try {
+    const ua = String(navigator.userAgent || '');
+    const platform = String(navigator.platform || '');
+    const maxTouch = Number(navigator.maxTouchPoints || 0);
+    const isIOS = /iPhone|iPad|iPod/i.test(ua) || (platform === 'MacIntel' && maxTouch > 1);
+    const isAndroid = /Android/i.test(ua);
+    const isMac = !isIOS && (/Macintosh|Mac OS X/i.test(ua) || /Mac/i.test(platform));
+    const isWindows = /Windows/i.test(ua);
+    const isSafari = /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|EdgiOS|OPR|FxiOS|Firefox/i.test(ua);
+
+    if (isIOS) {
+      return { id: 'ios', label: 'iPhone / iPad (iOS)', shortLabel: 'iPhone', isIOS: true, isSafari, isDesktop: false };
+    }
+    if (isAndroid) {
+      return { id: 'android', label: 'Android', shortLabel: 'Android', isIOS: false, isSafari: false, isDesktop: false };
+    }
+    if (isMac && isSafari) {
+      return { id: 'macos-safari', label: 'Mac (Safari)', shortLabel: 'Mac', isIOS: false, isSafari: true, isDesktop: true };
+    }
+    if (isMac) {
+      return { id: 'macos', label: 'Mac (Chrome / Edge)', shortLabel: 'Mac', isIOS: false, isSafari: false, isDesktop: true };
+    }
+    if (isWindows) {
+      return { id: 'windows', label: 'Windows (Chrome / Edge)', shortLabel: 'Windows', isIOS: false, isSafari: false, isDesktop: true };
+    }
+    return { id: 'desktop', label: 'Escritorio', shortLabel: 'Escritorio', isIOS: false, isSafari, isDesktop: true };
+  } catch {
+    return { id: 'desktop', label: 'Escritorio', shortLabel: 'Escritorio', isIOS: false, isSafari: false, isDesktop: true };
+  }
+}
+
+function applyLaunchShortcutFromUrl() {
+  try {
+    const searchParams = new URLSearchParams(window.location.search || '');
+    const tabParam = (searchParams.get('tab') || '').trim().toLowerCase();
+    const modeParam = (searchParams.get('mode') || '').trim().toLowerCase();
+    const subParam = (searchParams.get('sub') || '').trim().toLowerCase();
+    const sourceParam = (searchParams.get('source') || '').trim().toLowerCase();
+
+    const validTabs = new Set(['register', 'budget', 'fixed', 'reconcile', 'cloud']);
+    const validModes = new Set(['quick', 'split', 'internal']);
+    const validSubs = new Set(['wife', 'cmr', 'income', 'loans']);
+
+    if (validTabs.has(tabParam)) activeTab = tabParam;
+    if (validModes.has(modeParam)) registerMode = modeParam;
+    if (validSubs.has(subParam)) internalSubTab = subParam;
+
+    if (tabParam || modeParam || subParam || sourceParam) {
+      window.history.replaceState({}, document.title, window.location.pathname + (window.location.hash || ''));
+    }
+  } catch {}
+}
+
+applyLaunchShortcutFromUrl();
 
 // Estado de edición rápida en modal (1 toque) y último borrado para "Deshacer"
 let editingTxId = null;
@@ -331,8 +457,8 @@ function showToast(message, type = 'success', undoAction = null) {
   const toast = document.createElement('div');
   toast.className = `toast-item toast-${type}`;
   toast.innerHTML = `
-    <span>${message}</span>
-    ${undoAction ? `<button type="button" class="btn-toast-undo" data-action="${undoAction}">↩️ Deshacer</button>` : ''}
+    <span>${escapeHtml(message)}</span>
+    ${undoAction ? `<button type="button" class="btn-toast-undo" data-action="${escapeHtml(undoAction)}">↩️ Deshacer</button>` : ''}
   `;
   container.appendChild(toast);
   const duration = undoAction ? 6000 : 3400;
@@ -422,28 +548,40 @@ export function renderApp() {
   quickForm.author = userPrefs.activeAuthor || 'el';
   const metrics = getMonthMetrics(activeYearMonth);
   const hasDemoData = (appState.transactions || []).some((t) => t.isDemo);
+  const isInstalledApp = isRunningAsInstalledApp();
+  const hasCloudWebhook = Boolean(
+    userPrefs.googleSheetsWebhookUrl || appState.sharedIntegrations?.googleSheetsWebhookUrl
+  );
 
   root.innerHTML = `
     <!-- Header Compacto 2026 con Cinta Deslizable de Escudos -->
     <header class="top-header">
       <div class="header-inner">
         <div class="brand-block">
-          <div class="brand-logo">🛡️</div>
+          <div class="brand-logo">
+            <img src="./assets/icons/icon.svg" alt="Finanzas Familiar" class="brand-logo-img" />
+          </div>
           <div>
             <div class="brand-title-row">
               <h1 class="brand-title">Finanzas Familiar</h1>
               <button
                 type="button"
-                class="sync-live-pill"
+                class="sync-live-pill ${!isAppOnline ? 'sync-pill-offline' : ''}"
                 data-action="header-sync-click"
                 style="cursor:pointer;border:none;"
-                title="Toca para sincronizar ahora con Google Sheets o configurar el link de Marie"
+                title="${
+                  !isAppOnline
+                    ? 'Sin conexión: tus gastos se guardan en este dispositivo y se sincronizarán al volver internet'
+                    : 'Toca para sincronizar ahora con Google Sheets o configurar el link de Marie'
+                }"
               >
                 <span class="sync-dot"></span>
                 <span>${
-                  (userPrefs.googleSheetsWebhookUrl || appState.sharedIntegrations?.googleSheetsWebhookUrl)
-                    ? '☁️ Online Vivo'
-                    : '☁️ Conectar Online'
+                  !isAppOnline
+                    ? '📴 Offline (Local)'
+                    : hasCloudWebhook
+                      ? '☁️ Online Vivo'
+                      : '☁️ Conectar Online'
                 }</span>
               </button>
             </div>
@@ -454,10 +592,10 @@ export function renderApp() {
         <div class="header-controls">
           <div class="author-toggle" title="Selecciona quién usa este dispositivo">
             <button type="button" class="author-btn ${userPrefs.activeAuthor === 'el' ? 'active-el' : ''}" data-action="set-author" data-author="el">
-              🧔‍♂️ ${appState.familyConfig?.husbandName || 'Mauricio'}
+              🧔‍♂️ ${escapeHtml(appState.familyConfig?.husbandName || 'Mauricio')}
             </button>
             <button type="button" class="author-btn ${userPrefs.activeAuthor === 'ella' ? 'active-ella' : ''}" data-action="set-author" data-author="ella">
-              👩🏻 ${appState.familyConfig?.wifeName || 'Marie'}
+              👩🏻 ${escapeHtml(appState.familyConfig?.wifeName || 'Marie')}
             </button>
           </div>
 
@@ -466,6 +604,12 @@ export function renderApp() {
           <button type="button" class="btn-theme-toggle" data-action="toggle-theme" title="Cambiar modo Claro / Oscuro OLED">
             ${userPrefs.theme === 'dark' ? '☀️' : '🌙'}
           </button>
+
+          ${!isInstalledApp ? `
+            <button type="button" class="btn-install-app" data-action="install-pwa" title="Instalar como aplicación en Mac, Windows o iPhone">
+              📲 Instalar App
+            </button>
+          ` : ''}
 
           <button type="button" class="btn-excel-top" data-action="export-excel" title="Descargar libro Excel (.xlsx)">
             📊 Excel
@@ -544,7 +688,7 @@ export function renderApp() {
       </button>
       <button type="button" class="tab-btn ${activeTab === 'cloud' ? 'active' : ''}" data-action="switch-tab" data-tab="cloud">
         <span class="tab-icon">☁️</span>
-        <span class="tab-text">iPhone & IA</span>
+        <span class="tab-text">App & IA</span>
       </button>
     </nav>
 
@@ -557,6 +701,7 @@ export function renderApp() {
     </main>
 
     ${editingTxId ? renderEditTransactionModal() : ''}
+    ${isInstallGuideModalOpen ? renderInstallGuideModal() : ''}
   `;
 
   attachDynamicInputListeners();
@@ -660,15 +805,15 @@ function renderBurnRateAndDiagnosisWidget(metrics) {
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
             <div style="display:flex;align-items:center;gap:10px;">
               <div style="background:var(--primary-accent);color:#fff;font-weight:900;font-size:0.95rem;padding:6px 11px;border-radius:11px;">
-                ${diag.healthScore}/100
+                ${escapeHtml(diag.healthScore)}/100
               </div>
               <div>
                 <div style="display:flex;align-items:center;gap:6px;">
                   <strong style="font-size:0.88rem;">Diagnóstico Ejecutivo Familiar</strong>
-                  <span class="sem-badge ${diag.healthScore >= 80 ? 'bar-green' : diag.healthScore >= 60 ? 'bar-yellow' : 'bar-red'}">${diag.statusBadge}</span>
-                  ${hasAiForMonth ? `<span class="badge-split">✨ Gemini 3.8 Flash</span>` : `<span class="badge-reconciled">⚡ Instantáneo 0 ms</span>`}
+                  <span class="sem-badge ${diag.healthScore >= 80 ? 'bar-green' : diag.healthScore >= 60 ? 'bar-yellow' : 'bar-red'}">${escapeHtml(diag.statusBadge)}</span>
+                  ${hasAiForMonth ? `<span class="badge-split">✨ Gemini 4 Hydrogen</span>` : `<span class="badge-reconciled">⚡ Instantáneo 0 ms</span>`}
                 </div>
-                <p style="font-size:0.8rem;color:var(--text-main);margin-top:2px;">${diag.headline}</p>
+                <p style="font-size:0.8rem;color:var(--text-main);margin-top:2px;">${escapeHtml(diag.headline)}</p>
               </div>
             </div>
 
@@ -677,30 +822,30 @@ function renderBurnRateAndDiagnosisWidget(metrics) {
               class="btn-secondary-sm"
               data-action="run-ai-family-diagnosis"
               ${diagnosisState.isLoadingAI ? 'disabled' : ''}
-              title="${hasApiKey ? 'Analizar en profundidad con Gemini 3.8 Flash' : 'Configura tu clave gratuita en la pestaña iPhone & IA'}"
+              title="${hasApiKey ? 'Analizar en profundidad con Gemini 4 Hydrogen' : 'Configura tu clave gratuita en la pestaña App & IA'}"
             >
               ${diagnosisState.isLoadingAI
-                ? '⏳ Consultando a Gemini 3.8 Flash...'
+                ? '⏳ Consultando a Gemini 4 Hydrogen...'
                 : hasAiForMonth
                   ? '🔄 Actualizar Análisis IA'
-                  : '✨ Enriquecer con Gemini 3.8 Flash'}
+                  : '✨ Enriquecer con Gemini 4 Hydrogen'}
             </button>
           </div>
 
           ${diagnosisState.aiError ? `
             <div class="scan-error-box" style="margin-bottom:10px;">
-              ⚠️ ${diagnosisState.aiError}
+              ⚠️ ${escapeHtml(diagnosisState.aiError)}
             </div>
           ` : ''}
 
           <div class="insights-grid" style="margin-bottom:12px;">
             <div class="insight-box insight-cmr">
               <h4>🟢 Diagnóstico Escudo CMR</h4>
-              <p>${String(diag.cmrShieldDiagnosis)}</p>
+              <p>${escapeHtml(diag.cmrShieldDiagnosis)}</p>
             </div>
             <div class="insight-box insight-wife">
               <h4>💖 Fondo Familiar de Marie</h4>
-              <p>${String(diag.wifeAccountDiagnosis)}</p>
+              <p>${escapeHtml(diag.wifeAccountDiagnosis)}</p>
             </div>
           </div>
 
@@ -710,8 +855,8 @@ function renderBurnRateAndDiagnosisWidget(metrics) {
               <div style="display:flex;flex-direction:column;gap:6px;">
                 ${diag.categoryAlerts.slice(0, 3).map((alert) => `
                   <div style="font-size:0.78rem;padding:8px 11px;border-radius:10px;background:var(--bg-subtle);border-left:3px solid ${alert.status === 'danger' || alert.severity === 'CRITICO' ? '#ef4444' : '#f59e0b'};">
-                    <strong>${alert.categoryName || `${alert.icon || ''} ${alert.name || ''}`}:</strong>
-                    <span>${alert.recommendation || `${alert.message || ''} ${alert.actionableTip || ''}`}</span>
+                    <strong>${escapeHtml(alert.categoryName || `${alert.icon || ''} ${alert.name || ''}`)}:</strong>
+                    <span>${escapeHtml(alert.recommendation || `${alert.message || ''} ${alert.actionableTip || ''}`)}</span>
                   </div>
                 `).join('')}
               </div>
@@ -721,7 +866,7 @@ function renderBurnRateAndDiagnosisWidget(metrics) {
           <div style="background:var(--bg-subtle);border:1px solid var(--border-color);border-radius:12px;padding:10px 13px;">
             <strong style="font-size:0.8rem;display:block;margin-bottom:6px;">🎯 Top 3 Acciones Prioritarias para esta Semana:</strong>
             <ol style="margin-left:18px;font-size:0.79rem;display:flex;flex-direction:column;gap:4px;color:var(--text-main);">
-              ${(diag.top3Actions || []).map((act) => `<li>${act}</li>`).join('')}
+              ${(diag.top3Actions || []).map((act) => `<li>${escapeHtml(act)}</li>`).join('')}
             </ol>
           </div>
         </div>
@@ -783,7 +928,7 @@ function renderQuickExpenseForm(metrics) {
             class="text-input smart-natural-input"
             autocomplete="off"
             placeholder="🎙️ Dicta o escribe: '15 lucas feria' o '24500 pañales cmr'..."
-            value="${quickForm.naturalInputText || ''}"
+            value="${escapeHtml(quickForm.naturalInputText || '')}"
           />
           <button type="button" class="btn-smart-parse" data-action="apply-smart-natural-input">
             ✨ Autocompletar
@@ -803,12 +948,12 @@ function renderQuickExpenseForm(metrics) {
               type="button"
               class="author-preset-chip ${activeAuthor === 'ella' ? 'preset-ella' : 'preset-el'}"
               data-action="apply-author-preset"
-              data-cat="${preset.categoryId}"
-              data-pm="${preset.paymentMethod}"
-              data-note="${preset.defaultNote || preset.label}"
+              data-cat="${escapeHtml(preset.categoryId)}"
+              data-pm="${escapeHtml(preset.paymentMethod)}"
+              data-note="${escapeHtml(preset.defaultNote || preset.label)}"
             >
               <span>${preset.icon}</span>
-              <span>${preset.label}</span>
+              <span>${escapeHtml(preset.label)}</span>
             </button>
           `).join('')}
         </div>
@@ -966,7 +1111,7 @@ function renderQuickExpenseForm(metrics) {
             id="quick-note-input"
             class="text-input"
             placeholder="Ej: Lider, Feria, Pañales, Asado con Pedro..."
-            value="${quickForm.note}"
+            value="${escapeHtml(quickForm.note)}"
           />
         </div>
         <div class="input-group">
@@ -975,7 +1120,7 @@ function renderQuickExpenseForm(metrics) {
             type="date"
             id="quick-date-input"
             class="text-input"
-            value="${quickForm.date}"
+            value="${escapeHtml(quickForm.date)}"
           />
         </div>
       </div>
@@ -984,7 +1129,7 @@ function renderQuickExpenseForm(metrics) {
       <div id="live-impact-banner" class="live-impact-banner" style="display:none;"></div>
 
       <button type="submit" class="btn-primary-giant" data-action="save-quick-expense">
-        ✅ Guardar en ${selectedCat?.icon || ''} ${selectedCat?.name || 'Categoría'}
+        ✅ Guardar en ${selectedCat?.icon || ''} ${escapeHtml(selectedCat?.name || 'Categoría')}
       </button>
     </form>
   `;
@@ -1000,7 +1145,7 @@ function renderSplitReceiptForm() {
       <div class="split-intro-banner">
         <div>
           <h3>📸 Divisor de Boletas Mixtas (Supermercado / Farmacia)</h3>
-          <p>Cuando una sola boleta incluye <strong>Supermercado + Pañales Hija + Gustos</strong>. Toma una foto con <strong>Gemini 3.8 Flash</strong> o divídela aquí.</p>
+          <p>Cuando una sola boleta incluye <strong>Supermercado + Pañales Hija + Gustos</strong>. Toma una foto con <strong>Gemini 4 Hydrogen</strong> o divídela aquí.</p>
         </div>
         <div class="split-ai-actions">
           <label class="btn-upload-receipt">
@@ -1015,19 +1160,19 @@ function renderSplitReceiptForm() {
 
       ${splitForm.isScanning ? `
         <div class="scanning-status">
-          ⏳ Analizando los ítems de la boleta con <strong>Gemini 3.8 Flash</strong>...
+          ⏳ Analizando los ítems de la boleta con <strong>Gemini 4 Hydrogen</strong>...
         </div>
       ` : ''}
       ${splitForm.scanError ? `
         <div class="scan-error-box">
-          ⚠️ ${splitForm.scanError}
+          ⚠️ ${escapeHtml(splitForm.scanError)}
         </div>
       ` : ''}
 
       <div class="form-row-three">
         <div class="input-group">
           <label>Comercio / Lugar</label>
-          <input type="text" id="split-merchant-input" class="text-input" placeholder="Ej: Jumbo / Hiper Lider" value="${splitForm.merchant}" />
+          <input type="text" id="split-merchant-input" class="text-input" placeholder="Ej: Jumbo / Hiper Lider" value="${escapeHtml(splitForm.merchant)}" />
         </div>
         <div class="input-group">
           <label>Total Exacto Boleta (CLP)</label>
@@ -1069,7 +1214,7 @@ function renderSplitReceiptForm() {
               class="text-input split-sum-input"
               data-idx="${idx}"
               placeholder="Qué incluye (ej. Pañales Pampers)"
-              value="${s.summary || ''}"
+              value="${escapeHtml(s.summary || '')}"
             />
             ${splitForm.splits.length > 1 ? `
               <button type="button" class="btn-icon-danger" data-action="remove-split-row" data-idx="${idx}" title="Quitar fila">✕</button>
@@ -1223,7 +1368,7 @@ function renderInternalAndIncomeForm(metrics) {
             <div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:8px;">
               ${(metrics.baseIncomeItems || []).map((bi) => `
                 <span class="sem-badge bar-green" style="font-size:0.74rem;">
-                  📅 ${bi.date}${bi.budgetMonth && !String(bi.date || '').startsWith(bi.budgetMonth) ? ` (Imputado a ${getMonthNameLabel(bi.budgetMonth)})` : ''}: ${bi.note || 'Sueldo / Base'} — <strong>${formatCLP(bi.amount)}</strong>
+                  📅 ${escapeHtml(bi.date)}${bi.budgetMonth && !String(bi.date || '').startsWith(bi.budgetMonth) ? ` (Imputado a ${getMonthNameLabel(bi.budgetMonth)})` : ''}: ${escapeHtml(bi.note || 'Sueldo / Base')} — <strong>${formatCLP(bi.amount)}</strong>
                 </span>
               `).join('')}
             </div>
@@ -1237,7 +1382,7 @@ function renderInternalAndIncomeForm(metrics) {
           </div>
           <div class="input-group">
             <label>Concepto / Origen del Ingreso Extra</label>
-            <input type="text" id="income-note" class="text-input" value="${extraIncomeForm.note}" placeholder="Ej: Retiro extra utilidades Vías / Bono / Proyecto" />
+            <input type="text" id="income-note" class="text-input" value="${escapeHtml(extraIncomeForm.note)}" placeholder="Ej: Retiro extra utilidades Vías / Bono / Proyecto" />
           </div>
         </div>
 
@@ -1396,13 +1541,13 @@ function renderInternalAndIncomeForm(metrics) {
                       <div class="tx-icon-circle">${itemPct <= 0 ? '🛡️' : '⚖️'}</div>
                       <div class="tx-info">
                         <div class="tx-title-line">
-                          <strong>${item.note || 'Ingreso Extra'}</strong>
+                          <strong>${escapeHtml(item.note || 'Ingreso Extra')}</strong>
                           <span class="sem-badge ${itemPct <= 0 ? 'bar-green' : 'bar-yellow'}" style="font-size:0.7rem;">
                             ${destLabel}
                           </span>
                         </div>
                         <div class="tx-meta-line">
-                          <span>📅 ${item.date}</span>
+                          <span>📅 ${escapeHtml(item.date)}</span>
                           <span>•</span>
                           <span>Total: <strong>${formatCLP(item.amount)}</strong></span>
                         </div>
@@ -1417,7 +1562,7 @@ function renderInternalAndIncomeForm(metrics) {
                           max="100"
                           step="5"
                           class="text-input extra-income-pct-input"
-                          data-tx-id="${item.id}"
+                          data-tx-id="${escapeHtml(item.id)}"
                           value="${itemPct}"
                           style="width:62px;padding:4px 6px;font-size:0.76rem;text-align:center;font-weight:700;"
                         />
@@ -1425,7 +1570,7 @@ function renderInternalAndIncomeForm(metrics) {
                       </label>
                       <select
                         class="text-input extra-income-reassign-select"
-                        data-tx-id="${item.id}"
+                        data-tx-id="${escapeHtml(item.id)}"
                         style="padding:5px 8px;font-size:0.74rem;width:auto;min-width:185px;"
                         title="Cambiar el destino de la parte asignada a Presupuesto"
                       >
@@ -1436,7 +1581,7 @@ function renderInternalAndIncomeForm(metrics) {
                           .map((cat) => `<option value="cat:${cat.id}" ${selectVal === `cat:${cat.id}` ? 'selected' : ''}>🎯 Sumar % a ${cat.icon} ${cat.name}</option>`)
                           .join('')}
                       </select>
-                      <button type="button" class="btn-delete-tx" data-action="delete-tx" data-id="${item.id}" title="Eliminar este ingreso extra">
+                      <button type="button" class="btn-delete-tx" data-action="delete-tx" data-id="${escapeHtml(item.id)}" title="Eliminar este ingreso extra">
                         🗑️
                       </button>
                     </div>
@@ -1467,17 +1612,17 @@ function renderInternalAndIncomeForm(metrics) {
             ${metrics.loansByPerson.map((p) => `
               <div class="person-loan-card">
                 <div class="person-loan-info">
-                  <strong>👤 ${p.name}</strong>
+                  <strong>👤 ${escapeHtml(p.name)}</strong>
                   ${p.owedByUs > 0 ? `<small style="color:#ef4444;font-weight:700;">⏳ Le debemos: ${formatCLP(p.owedByUs)}</small>` : ''}
                   ${p.owedToUs > 0 ? `<small style="color:#10b981;font-weight:700;">🤝 Nos debe: ${formatCLP(p.owedToUs)}</small>` : ''}
                 </div>
                 <div>
                   ${p.owedByUs > 0 ? `
-                    <button type="button" class="btn-secondary-sm" data-action="settle-person-loan" data-person="${p.name}" data-amt="${p.owedByUs}" data-kind="repay">
+                    <button type="button" class="btn-secondary-sm" data-action="settle-person-loan" data-person="${escapeHtml(p.name)}" data-amt="${p.owedByUs}" data-kind="repay">
                       📤 Ya le pagué
                     </button>
                   ` : `
-                    <button type="button" class="btn-secondary-sm" data-action="settle-person-loan" data-person="${p.name}" data-amt="${p.owedToUs}" data-kind="collect">
+                    <button type="button" class="btn-secondary-sm" data-action="settle-person-loan" data-person="${escapeHtml(p.name)}" data-amt="${p.owedToUs}" data-kind="collect">
                       💵 Ya me pagó
                     </button>
                   `}
@@ -1638,20 +1783,20 @@ function renderTransactionRowsHtml(filteredTxs, totalMonthCount) {
 
         return `
           <div class="tx-row">
-            <div class="tx-left" data-action="open-edit-tx" data-id="${tx.id}" title="Toca para editar este movimiento">
+            <div class="tx-left" data-action="open-edit-tx" data-id="${escapeHtml(tx.id)}" title="Toca para editar este movimiento">
               <div class="tx-icon-circle">${icon}</div>
               <div class="tx-info">
                 <div class="tx-title-line">
-                  <strong>${title}</strong>
-                  ${isSplitTx ? `<span class="badge-split" title="Boleta dividida vinculada (${tx.splitGroupId || tx.receiptGroupId})">✂️ Dividida${splitTotalBadge}</span>` : ''}
+                  <strong>${escapeHtml(title)}</strong>
+                  ${isSplitTx ? `<span class="badge-split" title="Boleta dividida vinculada (${escapeHtml(tx.splitGroupId || tx.receiptGroupId)})">✂️ Dividida${splitTotalBadge}</span>` : ''}
                   ${tx.fixedTemplateId ? `<span class="badge-fixed">🏠 Fijo</span>` : ''}
                   ${tx.reconciled ? `<span class="badge-reconciled">✅ Banco OK</span>` : ''}
                 </div>
-                <div class="tx-note-line">${tx.note || 'Sin nota adicional'}</div>
+                <div class="tx-note-line">${escapeHtml(tx.note || 'Sin nota adicional')}</div>
                 <div class="tx-meta-line">
-                  <span>📅 ${tx.date}</span>
+                  <span>📅 ${escapeHtml(tx.date)}</span>
                   <span>•</span>
-                  <span>${pm ? `${pm.icon} ${pm.shortName}` : tx.paymentMethod}</span>
+                  <span>${pm ? `${pm.icon} ${pm.shortName}` : escapeHtml(tx.paymentMethod)}</span>
                   <span>•</span>
                   <span>${tx.author === 'ella' ? '👩🏻 Marie' : '🧔‍♂️ Mauricio'}</span>
                 </div>
@@ -1659,10 +1804,10 @@ function renderTransactionRowsHtml(filteredTxs, totalMonthCount) {
             </div>
             <div class="tx-right">
               <div class="tx-amount ${amountClass}">${prefix}${formatCLP(tx.amount)}</div>
-              <button type="button" class="btn-edit-tx" data-action="open-edit-tx" data-id="${tx.id}" title="Editar">
+              <button type="button" class="btn-edit-tx" data-action="open-edit-tx" data-id="${escapeHtml(tx.id)}" title="Editar">
                 ✏️
               </button>
-              <button type="button" class="btn-delete-tx" data-action="delete-tx" data-id="${tx.id}" title="Eliminar">
+              <button type="button" class="btn-delete-tx" data-action="delete-tx" data-id="${escapeHtml(tx.id)}" title="Eliminar">
                 🗑️
               </button>
             </div>
@@ -1732,7 +1877,7 @@ function renderRecentTransactionsList(metrics) {
               id="tx-search-input"
               class="text-input"
               placeholder="🔎 Buscar por nota, comercio, categoría o monto (ej: Lider, 48.500)..."
-              value="${txFilterState.searchQuery}"
+              value="${escapeHtml(txFilterState.searchQuery)}"
               autocomplete="off"
             />
           </div>
@@ -1806,7 +1951,7 @@ function renderEditTransactionModal() {
             </div>
             <div class="input-group">
               <label>Fecha</label>
-              <input type="date" id="edit-tx-date" class="text-input" value="${tx.date}" required />
+              <input type="date" id="edit-tx-date" class="text-input" value="${escapeHtml(tx.date)}" required />
             </div>
           </div>
 
@@ -1840,7 +1985,7 @@ function renderEditTransactionModal() {
             <select id="edit-tx-fixed-tpl" class="text-input">
               <option value="">— Gasto variable normal (No es cuenta fija) —</option>
               ${fixedTemplates.map((tpl) => `
-                <option value="${tpl.id}" ${tx.fixedTemplateId === tpl.id ? 'selected' : ''}>🏠 ${tpl.name} (~${formatCLP(tpl.estimatedAmount)})</option>
+                <option value="${escapeHtml(tpl.id)}" ${tx.fixedTemplateId === tpl.id ? 'selected' : ''}>🏠 ${escapeHtml(tpl.name)} (~${formatCLP(tpl.estimatedAmount)})</option>
               `).join('')}
             </select>
           </div>
@@ -1865,7 +2010,7 @@ function renderEditTransactionModal() {
 
           <div class="input-group" style="margin-bottom:14px;">
             <label>Nota / Detalle</label>
-            <input type="text" id="edit-tx-note" class="text-input" value="${tx.note || ''}" />
+            <input type="text" id="edit-tx-note" class="text-input" value="${escapeHtml(tx.note || '')}" />
           </div>
 
           <button type="submit" class="btn-primary-giant">
@@ -1943,7 +2088,7 @@ function renderAntExpensesAndComparisonCard(metrics) {
             <div class="ant-merchant-list">
               ${ant.topMerchants.slice(0, 4).map((m) => `
                 <span class="ant-merchant-pill">
-                  ${m.name}: <strong>${formatCLP(m.totalAmount)}</strong> (${m.count}x)
+                  ${escapeHtml(m.name)}: <strong>${formatCLP(m.totalAmount)}</strong> (${m.count}x)
                 </span>
               `).join('')}
             </div>
@@ -1954,7 +2099,7 @@ function renderAntExpensesAndComparisonCard(metrics) {
           ${subs.duplicateAlerts && subs.duplicateAlerts.length > 0 ? `
             ${subs.duplicateAlerts.map((dup) => `
               <div class="sub-duplicate-alert">
-                🚨 <strong>${dup.message}</strong>
+                🚨 <strong>${escapeHtml(dup.message)}</strong>
               </div>
             `).join('')}
           ` : ''}
@@ -2164,7 +2309,7 @@ function renderBudgetTab(metrics) {
             const isLocked = Boolean(metrics.monthCfg.lockedCategories?.[cat.id]);
             const isDynamicAnnual = cat.id === 'suscripciones_anuales' || Boolean(cat.isDynamicAnnual);
             const dueItemsNames = isDynamicAnnual
-              ? (metrics.annualSubSummary?.dueThisMonth || []).map((i) => i.name).join(', ')
+              ? (metrics.annualSubSummary?.dueThisMonth || []).map((i) => escapeHtml(i.name)).join(', ')
               : '';
 
             return `
@@ -2285,7 +2430,7 @@ function renderAnnualSubscriptionsSection(metrics) {
       ${showForm ? `
         <form id="annual-sub-form" class="budget-editor-box" style="margin-top:12px;margin-bottom:14px;">
           <h4 style="margin:0 0 10px;font-size:0.88rem;">
-            ${editingSub ? `✏️ Editar Suscripción Anual: ${editingSub.name}` : '➕ Programar Suscripción o Membresía Anual'}
+            ${editingSub ? `✏️ Editar Suscripción Anual: ${escapeHtml(editingSub.name)}` : '➕ Programar Suscripción o Membresía Anual'}
           </h4>
           <div class="form-row-two">
             <div class="input-group">
@@ -2295,7 +2440,7 @@ function renderAnnualSubscriptionsSection(metrics) {
                 id="ann-sub-name-input"
                 class="text-input"
                 placeholder="Ej: Microsoft 365 Familiar, Disney+ Anual, Antivirus..."
-                value="${editingSub ? editingSub.name : ''}"
+                value="${escapeHtml(editingSub ? editingSub.name : '')}"
                 required
               />
             </div>
@@ -2359,11 +2504,11 @@ function renderAnnualSubscriptionsSection(metrics) {
 
             return `
               <div class="tx-row" style="${isDueNow ? 'border:1.5px solid #0ea5e9;background:rgba(14,165,233,0.05);' : ''}">
-                <div class="tx-left" data-action="edit-annual-sub" data-id="${item.id}" title="Toca para editar esta suscripción anual">
+                <div class="tx-left" data-action="edit-annual-sub" data-id="${escapeHtml(item.id)}" title="Toca para editar esta suscripción anual">
                   <div class="tx-icon-circle">${isDueNow ? '🔔' : '📅'}</div>
                   <div class="tx-info">
                     <div class="tx-title-line">
-                      <strong>${item.name}</strong>
+                      <strong>${escapeHtml(item.name)}</strong>
                       <span class="sem-badge ${isDueNow ? 'bar-yellow' : 'bar-green'}" style="font-size:0.7rem;">
                         ${isDueNow ? `🔔 Se cobra este mes (${mName})` : `📅 Cobro en ${mName}`}
                       </span>
@@ -2383,17 +2528,17 @@ function renderAnnualSubscriptionsSection(metrics) {
                       type="button"
                       class="btn-secondary"
                       data-action="confirm-annual-sub-tx"
-                      data-id="${item.id}"
+                      data-id="${escapeHtml(item.id)}"
                       style="padding:5px 10px;font-size:0.74rem;border-color:#10b981;color:#047857;font-weight:700;"
                       title="Registrar el pago de esta suscripción anual en ${getMonthNameLabel(activeYearMonth)}"
                     >
                       ✅ Confirmar Pago
                     </button>
                   ` : ''}
-                  <button type="button" class="btn-edit-tx" data-action="edit-annual-sub" data-id="${item.id}" title="Editar suscripción anual">
+                  <button type="button" class="btn-edit-tx" data-action="edit-annual-sub" data-id="${escapeHtml(item.id)}" title="Editar suscripción anual">
                     ✏️
                   </button>
-                  <button type="button" class="btn-delete-tx" data-action="delete-annual-sub" data-id="${item.id}" title="Eliminar suscripción anual">
+                  <button type="button" class="btn-delete-tx" data-action="delete-annual-sub" data-id="${escapeHtml(item.id)}" title="Eliminar suscripción anual">
                     🗑️
                   </button>
                 </div>
@@ -2470,7 +2615,7 @@ function renderPatrimonyVaultSection(metrics) {
       ${showForm ? `
         <form id="patrimony-item-form" class="budget-editor-box" style="margin-bottom:14px;">
           <h4 style="margin:0 0 10px;font-size:0.88rem;">
-            ${editingItem ? `✏️ Editar Activo: ${editingItem.name}` : '➕ Registrar Activo en la Bóveda Patrimonial'}
+            ${editingItem ? `✏️ Editar Activo: ${escapeHtml(editingItem.name)}` : '➕ Registrar Activo en la Bóveda Patrimonial'}
           </h4>
           <div class="form-row-two">
             <div class="input-group">
@@ -2480,7 +2625,7 @@ function renderPatrimonyVaultSection(metrics) {
                 id="pat-name-input"
                 class="text-input"
                 placeholder="Ej: Bitcoin (BTC) — Hold Largo Plazo"
-                value="${editingItem ? editingItem.name : ''}"
+                value="${escapeHtml(editingItem ? editingItem.name : '')}"
                 required
               />
             </div>
@@ -2515,7 +2660,7 @@ function renderPatrimonyVaultSection(metrics) {
                 id="pat-inst-input"
                 class="text-input"
                 placeholder="Ej: Binance, Banco de Chile, Fintual..."
-                value="${editingItem ? editingItem.institution || '' : ''}"
+                value="${escapeHtml(editingItem ? editingItem.institution || '' : '')}"
               />
             </div>
           </div>
@@ -2536,7 +2681,7 @@ function renderPatrimonyVaultSection(metrics) {
                 id="pat-note-input"
                 class="text-input"
                 placeholder="Ej: No retirar nunca — ahorro largo plazo"
-                value="${editingItem ? editingItem.note || '' : ''}"
+                value="${escapeHtml(editingItem ? editingItem.note || '' : '')}"
               />
             </div>
           </div>
@@ -2561,15 +2706,15 @@ function renderPatrimonyVaultSection(metrics) {
             const ownerBadge = item.owner === 'ella' ? '👩🏻 Marie' : item.owner === 'el' ? '🧔‍♂️ Mauricio' : '👨‍👩‍👧 Familiar';
             return `
               <div class="tx-row">
-                <div class="tx-left" data-action="edit-patrimony-item" data-id="${item.id}" title="Toca para actualizar el valor de este activo">
+                <div class="tx-left" data-action="edit-patrimony-item" data-id="${escapeHtml(item.id)}" title="Toca para actualizar el valor de este activo">
                   <div class="tx-icon-circle">${catMeta.icon}</div>
                   <div class="tx-info">
                     <div class="tx-title-line">
-                      <strong>${item.name}</strong>
-                      ${item.institution ? `<span class="badge-fixed">🏛️ ${item.institution}</span>` : ''}
+                      <strong>${escapeHtml(item.name)}</strong>
+                      ${item.institution ? `<span class="badge-fixed">🏛️ ${escapeHtml(item.institution)}</span>` : ''}
                       <span class="badge-reconciled">🔒 Intocable</span>
                     </div>
-                    <div class="tx-note-line">${item.note || catMeta.label}</div>
+                    <div class="tx-note-line">${escapeHtml(item.note || catMeta.label)}</div>
                     <div class="tx-meta-line">
                       <span>${catMeta.label}</span>
                       <span>•</span>
@@ -2579,10 +2724,10 @@ function renderPatrimonyVaultSection(metrics) {
                 </div>
                 <div class="tx-right">
                   <div class="tx-amount tx-amt-income">${formatCLP(item.amountCLP)}</div>
-                  <button type="button" class="btn-edit-tx" data-action="edit-patrimony-item" data-id="${item.id}" title="Editar monto o detalle">
+                  <button type="button" class="btn-edit-tx" data-action="edit-patrimony-item" data-id="${escapeHtml(item.id)}" title="Editar monto o detalle">
                     ✏️
                   </button>
-                  <button type="button" class="btn-delete-tx" data-action="delete-patrimony-item" data-id="${item.id}" title="Eliminar de la bóveda">
+                  <button type="button" class="btn-delete-tx" data-action="delete-patrimony-item" data-id="${escapeHtml(item.id)}" title="Eliminar de la bóveda">
                     🗑️
                   </button>
                 </div>
@@ -2761,7 +2906,7 @@ function syncFixedTemplatesToViviendaBudget(ym = activeYearMonth) {
   monthCfg.lockedCategories.vivienda_fijos = true;
   monthCfg.lockedCategoriesUpdatedAt = nowISO;
 
-  // Repartir el resto del ingreso disponible proporcionalmente entre los presupuestos no fijos (🔓)
+  // Repartir el resto del ingreso disponible proporcionalmente entre los presupuestos no fijos (🔓) preservando deltas de ingresos extra
   const categories = (appState.categories || []).filter(
     (c) => c.id !== 'suscripciones_anuales' && !c.isDynamicAnnual
   );
@@ -2771,20 +2916,36 @@ function syncFixedTemplatesToViviendaBudget(ym = activeYearMonth) {
   const annualDue = Math.round(Number(monthCfg.categories.suscripciones_anuales || 0));
   const effectiveIncomeTarget = Math.max(0, Math.round(Number(monthCfg.incomeTarget || 2350000)) - annualDue);
 
+  const extraDeltas = getMonthExtraBudgetDeltasMap(appState, ym);
+  const baseCurrentAmounts = { ...monthCfg.categories };
+  for (const [cid, dAmt] of Object.entries(extraDeltas)) {
+    if (baseCurrentAmounts[cid] !== undefined && cid !== 'vivienda_fijos') {
+      baseCurrentAmounts[cid] = Math.max(0, Math.round(Number(baseCurrentAmounts[cid] || 0)) - dAmt);
+    }
+  }
+  baseCurrentAmounts.vivienda_fijos = viviendaSum;
+
   const dist = distributeBudgetProportionally({
     incomeTarget: effectiveIncomeTarget,
     savingsGoal: monthCfg.savingsGoal || 250000,
     categories,
-    currentAmounts: monthCfg.categories,
+    currentAmounts: baseCurrentAmounts,
     mode: 'current',
     lockedCategoryIds: lockedIds
   });
 
-  monthCfg.categories = {
+  const finalAllocations = {
     ...dist.allocations,
     vivienda_fijos: viviendaSum,
     ...(annualDue > 0 ? { suscripciones_anuales: annualDue } : {})
   };
+  for (const [cid, dAmt] of Object.entries(extraDeltas)) {
+    if (cid !== 'vivienda_fijos') {
+      finalAllocations[cid] = Math.max(0, Math.round(Number(finalAllocations[cid] || 0)) + dAmt);
+    }
+  }
+
+  monthCfg.categories = finalAllocations;
   monthCfg.updatedAt = nowISO;
   return viviendaSum;
 }
@@ -3009,15 +3170,6 @@ function renderFixedTab(metrics) {
 // ============================================================================
 // PESTAÑA 4: CONCILIADOR CON FILTROS INTELIGENTES PARA MARIE Y MAURICIO
 // ============================================================================
-function escapeHtml(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 function renderReconcileRowDetailDrawer(row) {
   if (!row || !row.showDetail) return '';
   const pmObj = PAYMENT_METHODS.find((p) => p.id === row.paymentMethod);
@@ -3060,10 +3212,18 @@ function renderReconcileRowDetailDrawer(row) {
           <strong>🧭 Contexto cronológico en la misma cartola (para recordar dónde estabas):</strong>
           <div style="display:flex;flex-direction:column;gap:2px;margin-top:3px;">
             ${row.neighborBefore ? `
-              <span>⬆️ <em>Movimiento contiguo en cartola (${row.neighborBefore.date}):</em> ${escapeHtml(row.neighborBefore.description)} (${row.neighborBefore.flow === 'in' ? '+' : '-'}${formatCLP(row.neighborBefore.amount)})</span>
+              <span>⬆️ <em>Movimiento contiguo anterior:</em> ${
+                typeof row.neighborBefore === 'object' && row.neighborBefore.description
+                  ? `(${escapeHtml(row.neighborBefore.date)}) ${escapeHtml(row.neighborBefore.description)} (${row.neighborBefore.flow === 'in' ? '+' : '-'}${formatCLP(row.neighborBefore.amount)})`
+                  : escapeHtml(String(row.neighborBefore))
+              }</span>
             ` : ''}
             ${row.neighborAfter ? `
-              <span>⬇️ <em>Movimiento contiguo en cartola (${row.neighborAfter.date}):</em> ${escapeHtml(row.neighborAfter.description)} (${row.neighborAfter.flow === 'in' ? '+' : '-'}${formatCLP(row.neighborAfter.amount)})</span>
+              <span>⬇️ <em>Movimiento contiguo posterior:</em> ${
+                typeof row.neighborAfter === 'object' && row.neighborAfter.description
+                  ? `(${escapeHtml(row.neighborAfter.date)}) ${escapeHtml(row.neighborAfter.description)} (${row.neighborAfter.flow === 'in' ? '+' : '-'}${formatCLP(row.neighborAfter.amount)})`
+                  : escapeHtml(String(row.neighborAfter))
+              }</span>
             ` : ''}
           </div>
         </div>
@@ -3167,7 +3327,7 @@ function renderReconcileTab() {
           class="statement-textarea"
           rows="4"
           placeholder="Sube 1 o más archivos arriba o pega aquí las líneas de tus cartolas..."
-        >${reconcileState.rawText}</textarea>
+        >${escapeHtml(reconcileState.rawText)}</textarea>
 
         <button type="button" class="btn-primary-giant" data-action="analyze-statement">
           🔍 Analizar Cartola Ahora
@@ -3225,7 +3385,7 @@ function renderReconcileTab() {
                       <div class="rec-row-left">
                         <span class="rec-status-pill pill-matched">✅ YA REGISTRADO (NO SE DUPLICA)</span>
                         ${renderReconcileRowTitleWithDetailBtn(row, idx)}
-                        <small>📅 ${row.date} • ${row.matchReason}</small>
+                        <small>📅 ${escapeHtml(row.date)} • ${escapeHtml(row.matchReason)}</small>
                         ${renderReconcileRowDetailDrawer(row)}
                       </div>
                       <div class="rec-row-right">
@@ -3259,7 +3419,7 @@ function renderReconcileTab() {
                       <div class="rec-row-left">
                         <span class="rec-status-pill pill-internal">${badgeTitle}</span>
                         ${renderReconcileRowTitleWithDetailBtn(row, idx)}
-                        <small>📅 ${row.date} • ${subText}</small>
+                        <small>📅 ${escapeHtml(row.date)} • ${escapeHtml(subText)}</small>
                         ${renderReconcileRowDetailDrawer(row)}
                       </div>
                       <div class="rec-row-controls">
@@ -3307,12 +3467,12 @@ function renderReconcileTab() {
                       <div class="rec-row-left">
                         <span class="rec-status-pill pill-matched">${pillText}</span>
                         ${renderReconcileRowTitleWithDetailBtn(row, idx)}
-                        <small>📅 ${row.date}${row.isLatePrevMonthSalary ? ` (Se imputará a ${getMonthNameLabel(activeYearMonth)})` : ''} • ${row.smartHint || ''}${row.glosaExplanation ? ` • 💡 ${escapeHtml(row.glosaExplanation)}` : ''}</small>
+                        <small>📅 ${escapeHtml(row.date)}${row.isLatePrevMonthSalary ? ` (Se imputará a ${getMonthNameLabel(activeYearMonth)})` : ''} • ${escapeHtml(row.smartHint || '')}${row.glosaExplanation ? ` • 💡 ${escapeHtml(row.glosaExplanation)}` : ''}</small>
                         ${renderReconcileRowDetailDrawer(row)}
                       </div>
                       <div class="rec-row-controls" style="flex-wrap:wrap;gap:8px;">
                         <select class="text-input rec-abono-action-select" data-idx="${idx}" style="width:auto;">
-                          <option value="base_income" ${row.abonoAction === 'base_income' ? 'selected' : ''}>💼 Sueldo / Ingreso Base de ${getMonthNameLabel(activeYearMonth)} (Parte de tus $2.800.000)</option>
+                          <option value="base_income" ${row.abonoAction === 'base_income' ? 'selected' : ''}>💼 Sueldo / Ingreso Base de ${getMonthNameLabel(activeYearMonth)}</option>
                           <option value="vias_invoice" ${row.abonoAction === 'vias_invoice' ? 'selected' : ''}>🧾 Factura Vías SpA (Liquidación Accionistas: IVA + 39% tuyo/papás y % hermanos)</option>
                           <option value="income" ${row.abonoAction === 'income' ? 'selected' : ''}>💰 Ingreso Extra Adicional (Diversificar % Presupuesto / Ahorro)</option>
                           <option value="reimburse" ${row.abonoAction === 'reimburse' ? 'selected' : ''}>↩️ Reembolso / Cuenta Compartida (Suma cupo)</option>
@@ -3415,7 +3575,7 @@ function renderReconcileTab() {
                     <div class="rec-row-left">
                       <span class="rec-status-pill pill-forgotten">🚨 CARGO NO REGISTRADO (-${formatCLP(row.amount)})</span>
                       ${renderReconcileRowTitleWithDetailBtn(row, idx)}
-                      <small>📅 ${row.date} • ${row.smartHint || ''}${row.glosaExplanation ? ` • 💡 ${escapeHtml(row.glosaExplanation)}` : ''}</small>
+                      <small>📅 ${escapeHtml(row.date)} • ${escapeHtml(row.smartHint || '')}${row.glosaExplanation ? ` • 💡 ${escapeHtml(row.glosaExplanation)}` : ''}</small>
                       ${renderReconcileRowDetailDrawer(row)}
                     </div>
                     <div class="rec-row-controls">
@@ -3451,22 +3611,145 @@ function renderReconcileTab() {
 }
 
 // ============================================================================
-// PESTAÑA 5: IPHONE WIFI QR, GOOGLE SHEETS (4G/5G), EXCEL & GEMINI IA
+// PESTAÑA 5: IPHONE WIFI / NUBE, GOOGLE SHEETS (4G/5G), EXCEL & GEMINI IA
+function renderInstallGuideModal() {
+  const platform = detectDevicePlatform();
+  const isInstalled = isRunningAsInstalledApp();
+  const hasNativePrompt = Boolean(deferredInstallPrompt);
+
+  return `
+    <div class="modal-backdrop" data-action="close-install-modal-backdrop">
+      <div class="modal-sheet install-modal-sheet">
+        <div class="modal-header">
+          <div class="install-modal-title-wrap">
+            <img src="./assets/icons/icon-192.png" alt="Finanzas Familiar" class="install-modal-icon" />
+            <div>
+              <h3 style="margin:0;">Instalar Finanzas Familiar</h3>
+              <p class="helper-text" style="margin:2px 0 0;">App independiente para Escritorio (Mac/Windows) e iPhone</p>
+            </div>
+          </div>
+          <button type="button" class="btn-clear-amount" data-action="close-install-modal" aria-label="Cerrar">✕</button>
+        </div>
+
+        <div class="install-status-row">
+          <span class="rec-status-pill ${isInstalled ? 'pill-matched' : 'pill-internal'}">
+            ${isInstalled ? '✅ Ya instalada en este dispositivo' : `💻 Detectado: ${escapeHtml(platform.label)}`}
+          </span>
+          <span class="rec-status-pill pill-matched">📡 100% Offline-First</span>
+        </div>
+
+        ${hasNativePrompt ? `
+          <div class="install-primary-cta">
+            <button type="button" class="btn-primary-giant" data-action="trigger-native-install">
+              📲 Instalar como App ahora en ${escapeHtml(platform.shortLabel)}
+            </button>
+            <p class="helper-text" style="text-align:center;margin-top:6px;">
+              Se abrirá en ventana propia con ícono en tu escritorio/Dock, sin barras de navegador.
+            </p>
+          </div>
+        ` : ''}
+
+        <div class="install-platforms-stack">
+          <div class="install-guide-card ${platform.id === 'ios' ? 'install-guide-highlight' : ''}">
+            <h4>📱 iPhone / iPad (Safari)</h4>
+            <ol class="setup-steps">
+              <li>Abre <strong>Finanzas Familiar</strong> en <strong>Safari</strong> (no dentro de WhatsApp ni Chrome).</li>
+              <li>Toca el botón <strong>Compartir</strong> (cuadrado con flecha hacia arriba) en la barra inferior.</li>
+              <li>Desliza y elige <strong>"Agregar a pantalla de inicio"</strong> → toca <strong>Agregar</strong>.</li>
+            </ol>
+          </div>
+
+          <div class="install-guide-card ${platform.id === 'macos-safari' ? 'install-guide-highlight' : ''}">
+            <h4>🍎 Mac (Safari — macOS Sonoma o superior)</h4>
+            <ol class="setup-steps">
+              <li>En la barra superior de Safari entra a <strong>Archivo → Agregar al Dock…</strong></li>
+              <li>Confirma el nombre <strong>Finanzas Familiar</strong> y haz clic en <strong>Agregar</strong>.</li>
+              <li>Quedará instalada como app real de macOS en tu Dock y Spotlight.</li>
+            </ol>
+          </div>
+
+          <div class="install-guide-card ${(platform.id === 'windows' || platform.id === 'macos' || platform.id === 'desktop') ? 'install-guide-highlight' : ''}">
+            <h4>🖥️ Windows / Mac (Chrome o Microsoft Edge)</h4>
+            <ol class="setup-steps">
+              <li>Haz clic en el ícono <strong>Instalar app (⊕ / monitor con flecha)</strong> al lado derecho de la barra de direcciones.</li>
+              <li>O abre el menú <strong>⋮</strong> → <strong>Transmitir, guardar y compartir → Instalar página como app</strong> (en Edge: <strong>Aplicaciones → Instalar este sitio como aplicación</strong>).</li>
+              <li>Se crea acceso directo con ventana independiente, ícono propio y accesos rápidos con clic derecho.</li>
+            </ol>
+          </div>
+        </div>
+
+        <p class="helper-text" style="margin-top:12px;">
+          💡 <strong>Tip multi-dispositivo:</strong> Conecta Google Sheets en <strong>☁️ App & IA</strong> para que el computador y los iPhones de Mauricio y Marie se sincronicen automáticamente en vivo.
+        </p>
+      </div>
+    </div>
+  `;
+}
+
+// ============================================================================
+// PESTAÑA 5: APP ESCRITORIO, IPHONE, NUBE (GOOGLE SHEETS) & GEMINI IA
 // ============================================================================
 function renderCloudTab() {
   const webhookUrl =
     userPrefs.googleSheetsWebhookUrl || appState.sharedIntegrations?.googleSheetsWebhookUrl || '';
+  const syncPin =
+    userPrefs.syncPin || appState.sharedIntegrations?.syncPin || '';
   const hasCloudConnected = Boolean(webhookUrl && webhookUrl.startsWith('https://script.google.com/'));
-  const marieMagicUrl = buildMagicInstallLink('ella');
   const localWifiUrl = `http://${detectedLocalIp}:8090`;
-  const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(marieMagicUrl)}`;
+  const isInstalledApp = isRunningAsInstalledApp();
+  const devicePlatform = detectDevicePlatform();
 
   return `
+    <section class="card-panel install-app-panel" style="margin-bottom:16px;">
+      <div class="install-panel-head">
+        <div class="install-panel-brand">
+          <img src="./assets/icons/icon-192.png" alt="Ícono Finanzas Familiar" class="install-panel-icon" />
+          <div>
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+              <h2 class="section-title" style="margin:0;">📲 App de Escritorio (Mac / Windows) & iPhone</h2>
+              <span class="rec-status-pill ${isInstalledApp ? 'pill-matched' : 'pill-internal'}" style="font-size:0.74rem;">
+                ${isInstalledApp ? '✅ Ejecutando como App Instalada' : `🌐 Navegador · ${escapeHtml(devicePlatform.label)}`}
+              </span>
+            </div>
+            <p class="section-subtitle" style="margin-top:4px;">
+              Funciona como aplicación independiente con ícono propio, soporte offline completo (incluyendo exportación Excel) y atajos de teclado en escritorio (<code>Alt+1</code> a <code>Alt+5</code>).
+            </p>
+          </div>
+        </div>
+        <div class="install-panel-actions">
+          ${!isInstalledApp ? `
+            <button type="button" class="btn-primary" data-action="install-pwa">
+              ${deferredInstallPrompt ? '📲 Instalar App Ahora' : '📲 Cómo Instalar en este Equipo'}
+            </button>
+          ` : `
+            <button type="button" class="btn-secondary" data-action="open-install-guide">
+              📖 Ver guía para otros dispositivos
+            </button>
+          `}
+        </div>
+      </div>
+
+      <div class="install-mini-grid">
+        <div class="install-mini-card">
+          <strong>📱 iPhone (Safari)</strong>
+          <span>Abre tu Link Mágico en Safari → <em>Compartir</em> → <em>Agregar a pantalla de inicio</em>.</span>
+        </div>
+        <div class="install-mini-card">
+          <strong>🍎 Mac (Safari / Chrome)</strong>
+          <span>En Safari: <em>Archivo → Agregar al Dock</em>. En Chrome: clic en <em>Instalar App</em>.</span>
+        </div>
+        <div class="install-mini-card">
+          <strong>🪟 Windows (Chrome / Edge)</strong>
+          <span>Clic en <em>Instalar App</em> arriba o en el ícono de la barra de direcciones.</span>
+        </div>
+      </div>
+    </section>
+
     <section class="card-panel" style="margin-bottom:16px;border:2px solid var(--primary-accent);">
       <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:18px;">
         <div style="flex:1;min-width:260px;">
           <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:6px;">
-            <h2 class="section-title" style="margin:0;">🌍 Modo Online iPhone: Santiago ↔ Algarrobo</h2>
+            <h2 class="section-title" style="margin:0;">🌍 Sincronización Familiar en Vivo (Multi-Dispositivo)</h2>
             <span class="rec-status-pill ${hasCloudConnected ? 'pill-matched' : 'pill-internal'}" style="font-size:0.75rem;">
               ${hasCloudConnected ? '🟢 Nube Conectada en Vivo' : '🟡 Paso 1: Conecta tu Google Sheet abajo'}
             </span>
@@ -3474,14 +3757,14 @@ function renderCloudTab() {
           <p class="section-subtitle" style="margin-top:4px;">
             ${
               hasCloudConnected
-                ? '¡Todo listo! El Link Mágico de abajo ya lleva tu Google Sheets integrado y el perfil de 👩🏻 Marie pre-seleccionado para que ella lo abra en Algarrobo sin configurar nada:'
-                : 'Para que tu iPhone en Santiago y el de Marie en Algarrobo sincronicen solos con 4G/5G/WiFi, primero pega abajo la URL de tu Google Sheet y luego envíale el Link Mágico por WhatsApp:'
+                ? '¡Todo listo! El Link Mágico de abajo usa fragmento cifrado local (#) y lleva el perfil de 👩🏻 Marie pre-seleccionado sin exponer credenciales a servidores externos:'
+                : 'Para que ambos iPhones sincronicen solos con 4G/5G/WiFi, primero pega abajo la URL de tu Google Sheet y luego envíale el Link Mágico por WhatsApp:'
             }
           </p>
           <ol class="setup-steps" style="margin-top:10px;font-size:0.84rem;">
             <li>Toca <strong>"💬 Enviar App Lista por WhatsApp a Marie"</strong> abajo.</li>
-            <li>Marie abre ese link en <strong>Safari</strong> en su iPhone en Algarrobo y toca <strong>Compartir → "Agregar a pantalla de inicio"</strong>.</li>
-            <li>¡Listo! Cada vez que tú en Santiago o ella en Algarrobo anoten un gasto, ambos iPhones se actualizan solos en segundos sin pisarse los datos.</li>
+            <li>Marie abre ese link en <strong>Safari</strong> en su iPhone y toca <strong>Compartir → "Agregar a pantalla de inicio"</strong>.</li>
+            <li>¡Listo! Cada vez que cualquiera de los dos anote un gasto, ambos iPhones se actualizan solos en segundos sin pisarse los datos.</li>
           </ol>
 
           <div class="cloud-actions-row" style="margin-top:14px;display:flex;flex-wrap:wrap;gap:10px;">
@@ -3496,10 +3779,21 @@ function renderCloudTab() {
             </button>
           </div>
         </div>
-        <div style="text-align:center;background:#ffffff;padding:12px;border-radius:16px;border:1px solid #cbd5e1;min-width:170px;">
-          <img src="${qrImgUrl}" alt="QR iPhone Online" width="144" height="144" style="display:block;margin:0 auto 6px;border-radius:8px;" />
-          <strong style="font-size:0.74rem;color:#0f172a;display:block;">QR Directo para Marie</strong>
-          <small style="font-size:0.68rem;color:#475569;display:block;margin-top:2px;">WiFi Casa: ${localWifiUrl}</small>
+        <div style="text-align:center;background:#ffffff;padding:14px 16px;border-radius:16px;border:1px solid #cbd5e1;min-width:175px;">
+          <svg viewBox="0 0 120 120" width="96" height="96" style="display:block;margin:0 auto 8px;" aria-label="Emparejamiento Privado Local">
+            <rect x="6" y="6" width="108" height="108" rx="18" fill="#0f172a" />
+            <rect x="18" y="18" width="28" height="28" rx="6" fill="none" stroke="#38bdf8" stroke-width="5" />
+            <rect x="27" y="27" width="10" height="10" rx="2" fill="#38bdf8" />
+            <rect x="74" y="18" width="28" height="28" rx="6" fill="none" stroke="#38bdf8" stroke-width="5" />
+            <rect x="83" y="27" width="10" height="10" rx="2" fill="#38bdf8" />
+            <rect x="18" y="74" width="28" height="28" rx="6" fill="none" stroke="#38bdf8" stroke-width="5" />
+            <rect x="27" y="83" width="10" height="10" rx="2" fill="#38bdf8" />
+            <path d="M56 54 h18 v14 a9 9 0 0 1 -18 0 z" fill="#10b981" />
+            <path d="M60 54 v-6 a5 5 0 0 1 10 0 v6" fill="none" stroke="#10b981" stroke-width="3.5" />
+          </svg>
+          <strong style="font-size:0.75rem;color:#0f172a;display:block;">🔒 Link Mágico 100% Local</strong>
+          <small style="font-size:0.67rem;color:#475569;display:block;margin-top:2px;">Sin envío a servidores QR externos</small>
+          <small style="font-size:0.67rem;color:#475569;display:block;margin-top:3px;">WiFi Casa: ${escapeHtml(localWifiUrl)}</small>
         </div>
       </div>
     </section>
@@ -3508,17 +3802,29 @@ function renderCloudTab() {
       <section class="card-panel">
         <h2 class="section-title">☁️ Motor en la Nube (Google Sheets 4G/5G Automático)</h2>
         <p class="section-subtitle">
-          Sincroniza automáticamente cada 10 segundos entre Santiago y Algarrobo y respalda todo en tu Google Drive.
+          Sincroniza automáticamente cada 10 segundos entre todos tus dispositivos y respalda todo en tu Google Drive.
         </p>
 
         <div class="input-group mt-sm">
-          <label>URL de tu Web App de Google Apps Script (Se incluye sola en el Link Mágico de Marie)</label>
+          <label>URL de tu Web App de Google Apps Script (Se incluye en el fragmento <code>#</code> del Link Mágico)</label>
           <input
             type="url"
             id="gsheets-url-input"
             class="text-input"
             placeholder="https://script.google.com/macros/s/.../exec"
-            value="${webhookUrl}"
+            value="${escapeHtml(webhookUrl)}"
+          />
+        </div>
+
+        <div class="input-group mt-sm">
+          <label>🔒 PIN Familiar de Sincronización (Opcional — protege tu servidor local y Google Sheets)</label>
+          <input
+            type="password"
+            id="sync-pin-input"
+            class="text-input"
+             autocomplete="off"
+            placeholder="Opcional: ej. 4 a 8 dígitos o frase secreta familiar"
+            value="${escapeHtml(syncPin)}"
           />
         </div>
 
@@ -3534,7 +3840,7 @@ function renderCloudTab() {
         <div class="setup-guide-box">
           <h4>📋 Actívalo gratis en 90 segundos (solo 1 vez):</h4>
           <ol class="setup-steps">
-            <li>Crea una hoja en <a href="https://sheets.new" target="_blank" rel="noopener" style="color:var(--primary-accent);">sheets.new</a> y entra a <strong>Extensiones → Apps Script</strong>.</li>
+            <li>Crea una hoja en <a href="https://sheets.new" target="_blank" rel="noopener noreferrer" style="color:var(--primary-accent);">sheets.new</a> y entra a <strong>Extensiones → Apps Script</strong>.</li>
             <li>Copia el código con el botón de abajo, pégalo en Apps Script y dale a <strong>Implementar → Nueva implementación → Aplicación web (Acceso: Cualquier persona)</strong>.</li>
             <li>Pega la URL generada arriba, toca <strong>Guardar</strong> y mándale el botón verde de WhatsApp a Marie.</li>
           </ol>
@@ -3545,7 +3851,7 @@ function renderCloudTab() {
       </section>
 
       <section class="card-panel">
-        <h2 class="section-title">🤖 Escáner IA (Gemini 3.8 Flash) & Excel (.xlsx)</h2>
+        <h2 class="section-title">🤖 Escáner IA (Gemini 4 Hydrogen) & Excel (.xlsx)</h2>
         <p class="section-subtitle">
           Se usa en 2 funciones opcionales: <strong>Escanear fotos de boletas</strong> y <strong>Clasificar comercios raros de cartola</strong>.
         </p>
@@ -3556,8 +3862,9 @@ function renderCloudTab() {
             type="password"
             id="gemini-key-input"
             class="text-input"
+            autocomplete="off"
             placeholder="AIzaSy..."
-            value="${userPrefs.geminiApiKey || appState.sharedIntegrations?.geminiApiKey || ''}"
+            value="${escapeHtml(userPrefs.geminiApiKey || appState.sharedIntegrations?.geminiApiKey || '')}"
           />
         </div>
         <button type="button" class="btn-secondary mt-xs" data-action="save-gemini-key">
@@ -3871,6 +4178,12 @@ function attachDynamicInputListeners() {
         showToast('Ingresa un monto mayor a $0', 'error');
         return;
       }
+      const prevType = target.type;
+      const wasExtraIncome = Boolean(target.isExtraIncome || target.extraBudgetDelta);
+      if (wasExtraIncome) {
+        revertExtraIncomeDeltaFromBudget(target);
+      }
+
       target.amount = newAmt;
       target.date = document.getElementById('edit-tx-date')?.value || target.date;
       const typeEl = document.getElementById('edit-tx-type');
@@ -3885,9 +4198,27 @@ function attachDynamicInputListeners() {
       } else if (target.type === 'cmr_payment') {
         target.categoryId = 'pago_tarjeta';
       } else if (target.type === 'income') {
-        target.categoryId = 'ingreso_sueldo';
+        target.categoryId = target.isExtraIncome
+          ? 'ingreso_extra'
+          : target.categoryId === 'sueldo_base'
+            ? 'sueldo_base'
+            : 'ingreso_sueldo';
       } else if (['loan_given', 'loan_collected', 'loan_received', 'loan_repaid'].includes(target.type)) {
         target.categoryId = 'prestamo_encargo';
+      }
+
+      if (target.type === 'income' && target.isExtraIncome) {
+        applyExtraIncomeAllocationToBudget(
+          target,
+          target.extraIncomeMode || 'diversified',
+          target.extraTargetCategoryId || null,
+          target.extraBudgetPct
+        );
+      } else if (wasExtraIncome && prevType === 'income' && target.type !== 'income') {
+        target.isExtraIncome = false;
+        target.extraIncomeMode = null;
+        target.extraTargetCategoryId = null;
+        target.extraBudgetDelta = null;
       }
 
       const fixedTplEl = document.getElementById('edit-tx-fixed-tpl');
@@ -3896,7 +4227,7 @@ function attachDynamicInputListeners() {
         if (target.type === 'expense' && tplVal) {
           target.fixedTemplateId = tplVal;
         } else {
-          delete target.fixedTemplateId;
+          target.fixedTemplateId = null;
         }
       }
 
@@ -3957,7 +4288,7 @@ function attachDynamicInputListeners() {
     };
   });
 
-  // Escáner de foto de boleta con Gemini 3.8 Flash
+  // Escáner de foto de boleta con Gemini 4 Hydrogen
   const photoInput = document.getElementById('receipt-photo-input');
   if (photoInput) {
     photoInput.onchange = async (e) => {
@@ -3976,7 +4307,7 @@ function attachDynamicInputListeners() {
           splitForm.splits = result.splits;
         }
         splitForm.isScanning = false;
-        showToast('✨ Boleta desglosada con Gemini 3.8 Flash', 'success');
+        showToast('✨ Boleta desglosada con Gemini 4 Hydrogen', 'success');
       } catch (err) {
         splitForm.isScanning = false;
         splitForm.scanError = err.message || 'No se pudo analizar la foto.';
@@ -4538,7 +4869,8 @@ function attachDynamicInputListeners() {
       const rows = parseBankStatementText(
         reconcileState.rawText,
         activeYearMonth,
-        reconcileState.defaultSourceMethod
+        reconcileState.defaultSourceMethod,
+        { familyConfig: appState.familyConfig }
       );
       if (rows.length > 0) {
         const monthTxs = (appState.transactions || []).filter((t) =>
@@ -4551,7 +4883,11 @@ function attachDynamicInputListeners() {
           appState.transactions,
           appState.learnedContacts || {},
           appState.fixedTemplates || [],
-          { activeYearMonth, onlyActiveMonth: reconcileState.onlyActiveMonth }
+          {
+            activeYearMonth,
+            onlyActiveMonth: reconcileState.onlyActiveMonth,
+            familyConfig: appState.familyConfig
+          }
         );
         const visibleRows = reconcileState.analyzedRows.filter(
           (r) => !reconcileState.onlyActiveMonth || !r.isPreviousMonth
@@ -4664,7 +5000,7 @@ function attachDynamicInputListeners() {
           row.viasNetMode = 'income';
         }
       }
-      syncViasSiblingPayoutRows(reconcileState.analyzedRows);
+      syncViasSiblingPayoutRows(reconcileState.analyzedRows, appState.transactions);
       row.selectedToImport = e.target.value !== 'ignore';
       renderApp();
     };
@@ -4679,7 +5015,7 @@ function attachDynamicInputListeners() {
         row.viasPaidSiblings = { gabriel: true, natalia: true, daniel: true };
       }
       row.viasPaidSiblings[sib] = e.target.checked;
-      syncViasSiblingPayoutRows(reconcileState.analyzedRows);
+      syncViasSiblingPayoutRows(reconcileState.analyzedRows, appState.transactions);
       renderApp();
     };
   });
@@ -4795,8 +5131,8 @@ function applyExtraIncomeAllocationToBudget(tx, mode = 'savings', targetCategory
     tx.extraSavingsPct = 100;
     tx.extraToBudgetAmount = 0;
     tx.extraToSavingsAmount = amt;
-    delete tx.extraTargetCategoryId;
-    delete tx.extraBudgetDelta;
+    tx.extraTargetCategoryId = null;
+    tx.extraBudgetDelta = null;
   } else if ((mode === 'category' || mode === 'diversified_category') && targetCategoryId && mCfg?.categories) {
     tx.extraIncomeMode = budgetPct < 100 ? 'diversified_category' : 'category';
     tx.extraTargetCategoryId = targetCategoryId;
@@ -4805,7 +5141,7 @@ function applyExtraIncomeAllocationToBudget(tx, mode = 'savings', targetCategory
     mCfg.updatedAt = nowISO;
   } else if (mCfg?.categories) {
     tx.extraIncomeMode = budgetPct < 100 ? 'diversified' : 'proportional';
-    delete tx.extraTargetCategoryId;
+    tx.extraTargetCategoryId = null;
     const categories = (appState.categories || []).filter(
       (c) => c.id !== 'suscripciones_anuales' && !c.isDynamicAnnual
     );
@@ -4834,8 +5170,8 @@ function applyExtraIncomeAllocationToBudget(tx, mode = 'savings', targetCategory
     mCfg.updatedAt = nowISO;
   } else {
     tx.extraIncomeMode = 'savings';
-    delete tx.extraTargetCategoryId;
-    delete tx.extraBudgetDelta;
+    tx.extraTargetCategoryId = null;
+    tx.extraBudgetDelta = null;
   }
 }
 
@@ -4865,7 +5201,7 @@ document.addEventListener('click', async (e) => {
     const apiKey = userPrefs.geminiApiKey || appState.sharedIntegrations?.geminiApiKey || '';
     if (!apiKey.trim()) {
       diagnosisState.aiError =
-        'Para consultar a Gemini 3.8 Flash en vivo, guarda tu clave gratuita en la pestaña "☁️ iPhone & IA". Mientras tanto, estás viendo el Diagnóstico Instantáneo 0 ms.';
+        'Para consultar a Gemini 4 Hydrogen en vivo, guarda tu clave gratuita en la pestaña "☁️ App & IA". Mientras tanto, estás viendo el Diagnóstico Instantáneo 0 ms.';
       renderApp();
       return;
     }
@@ -4901,7 +5237,7 @@ document.addEventListener('click', async (e) => {
       diagnosisState.aiAuditResult = aiResult;
       diagnosisState.aiAuditMonth = activeYearMonth;
       diagnosisState.isLoadingAI = false;
-      showToast('✨ Diagnóstico enriquecido con Gemini 3.8 Flash', 'success');
+      showToast('✨ Diagnóstico enriquecido con Gemini 4 Hydrogen', 'success');
     } catch (err) {
       diagnosisState.isLoadingAI = false;
       diagnosisState.aiError = err.message || 'No se pudo conectar con Gemini IA.';
@@ -4946,6 +5282,39 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
+  if (action === 'install-pwa' || action === 'trigger-native-install') {
+    if (deferredInstallPrompt) {
+      try {
+        deferredInstallPrompt.prompt();
+        const choice = await deferredInstallPrompt.userChoice;
+        deferredInstallPrompt = null;
+        if (choice?.outcome === 'accepted') {
+          isInstallGuideModalOpen = false;
+          showToast('🎉 ¡Instalando Finanzas Familiar como App!', 'success');
+        }
+        renderApp();
+        return;
+      } catch {
+        deferredInstallPrompt = null;
+      }
+    }
+    isInstallGuideModalOpen = true;
+    renderApp();
+    return;
+  }
+
+  if (action === 'open-install-guide') {
+    isInstallGuideModalOpen = true;
+    renderApp();
+    return;
+  }
+
+  if (action === 'close-install-modal' || (action === 'close-install-modal-backdrop' && e.target === btn)) {
+    isInstallGuideModalOpen = false;
+    renderApp();
+    return;
+  }
+
   if (action === 'jump-shield') {
     const target = btn.dataset.target;
     if (target === 'budget') {
@@ -4983,7 +5352,26 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  if (action === 'clear-demo-data' || action === 'clear-all-transactions') {
+  if (action === 'clear-demo-data') {
+    const demoTxs = (appState.transactions || []).filter((t) => t && t.isDemo);
+    if (demoTxs.length > 0) {
+      lastDeletedBatch = demoTxs.map((t) => ({ ...t }));
+      lastDeletedTx = lastDeletedBatch[0] || null;
+    }
+    appState = clearDemoTransactions(appState);
+    showToast(
+      '🧹 Datos de demostración eliminados (tus movimientos reales siguen intactos)',
+      'success',
+      lastDeletedBatch && lastDeletedBatch.length > 0 ? 'undo-delete-tx' : null
+    );
+    renderApp();
+    return;
+  }
+
+  if (action === 'clear-all-transactions') {
+    if (!window.confirm('¿Estás seguro de vaciar TODOS los movimientos en todos tus dispositivos?')) {
+      return;
+    }
     const allTxs = appState.transactions || [];
     if (allTxs.length > 0) {
       lastDeletedBatch = allTxs.map((t) => ({ ...t }));
@@ -4998,7 +5386,7 @@ document.addEventListener('click', async (e) => {
     appState.demoCleared = true;
     saveState(appState);
     showToast(
-      '🧹 Todos los movimientos de prueba fueron borrados (Historial en $0 en todos tus dispositivos)',
+      '🧹 Todos los movimientos fueron vaciados (Historial en $0 en todos tus dispositivos)',
       'success',
       lastDeletedBatch && lastDeletedBatch.length > 0 ? 'undo-delete-tx' : null
     );
@@ -5246,16 +5634,27 @@ document.addEventListener('click', async (e) => {
     const lockedIds = Object.keys(monthCfg.lockedCategories || {}).filter(
       (cid) => Boolean(monthCfg.lockedCategories[cid])
     );
+    const extraDeltas = getMonthExtraBudgetDeltasMap(appState, activeYearMonth);
+    const baseCurrentAmounts = { ...(monthCfg.categories || {}) };
+    for (const [cid, dAmt] of Object.entries(extraDeltas)) {
+      if (baseCurrentAmounts[cid] !== undefined) {
+        baseCurrentAmounts[cid] = Math.max(0, Math.round(Number(baseCurrentAmounts[cid] || 0)) - dAmt);
+      }
+    }
     const dist = distributeBudgetProportionally({
       incomeTarget: monthCfg.incomeTarget || 2350000,
       savingsGoal: monthCfg.savingsGoal || 250000,
       categories,
-      currentAmounts: monthCfg.categories || {},
+      currentAmounts: baseCurrentAmounts,
       mode: 'current',
       lockedCategoryIds: lockedIds
     });
+    const finalAllocations = { ...dist.allocations };
+    for (const [cid, dAmt] of Object.entries(extraDeltas)) {
+      finalAllocations[cid] = Math.max(0, Math.round(Number(finalAllocations[cid] || 0)) + dAmt);
+    }
     const nowISO = new Date().toISOString();
-    monthCfg.categories = { ...dist.allocations };
+    monthCfg.categories = finalAllocations;
     monthCfg.updatedAt = nowISO;
     saveState(appState);
     showToast(
@@ -5710,7 +6109,7 @@ document.addEventListener('click', async (e) => {
         delete appState.deletedTransactionIds[item.id];
       }
       if (item.type === 'income' && item.extraBudgetDelta) {
-        const txYm = String(item.date || activeYearMonth).slice(0, 7);
+        const txYm = resolveTxBudgetMonth(item) || activeYearMonth;
         ensureMonthBudget(appState, txYm);
         const mCfg = appState.monthlyBudgets?.[txYm];
         if (mCfg?.categories) {
@@ -5757,40 +6156,44 @@ document.addEventListener('click', async (e) => {
     if (!Array.isArray(appState.fixedTemplates)) appState.fixedTemplates = [];
     if (!appState.deletedFixedTemplateIds) appState.deletedFixedTemplateIds = {};
 
-    const detectedPacs = [
-      {
-        id: 'fix_pac_augustar',
-        name: 'PAC Augustar Seguros de Vida',
-        categoryId: 'vivienda_fijos',
-        estimatedAmount: 49825,
-        defaultPaymentMethod: 'bch_ctacte',
-        dayOfMonth: 2
-      },
-      {
-        id: 'fix_pac_metlife_1',
-        name: 'PAC MetLife Seguros de Vida (Póliza Principal)',
-        categoryId: 'vivienda_fijos',
-        estimatedAmount: 42279,
-        defaultPaymentMethod: 'bch_ctacte',
-        dayOfMonth: 2
-      },
-      {
-        id: 'fix_pac_metlife_2',
-        name: 'PAC MetLife Seguros de Vida (Adicional)',
-        categoryId: 'vivienda_fijos',
-        estimatedAmount: 9598,
-        defaultPaymentMethod: 'bch_ctacte',
-        dayOfMonth: 2
-      },
-      {
-        id: 'fix_khipu_servicios',
-        name: 'Khipu / GGCC / Servicios Online',
-        categoryId: 'vivienda_fijos',
-        estimatedAmount: 36261,
-        defaultPaymentMethod: 'bch_vista',
-        dayOfMonth: 4
-      }
-    ];
+    const detectedPacs =
+      Array.isArray(appState.familyConfig?.detectedPacsPreset) &&
+      appState.familyConfig.detectedPacsPreset.length > 0
+        ? appState.familyConfig.detectedPacsPreset
+        : [
+            {
+              id: 'fix_pac_augustar',
+              name: 'PAC Seguros de Vida (Póliza 1)',
+              categoryId: 'vivienda_fijos',
+              estimatedAmount: 45000,
+              defaultPaymentMethod: 'bch_ctacte',
+              dayOfMonth: 2
+            },
+            {
+              id: 'fix_pac_metlife_1',
+              name: 'PAC Seguros de Vida (Póliza Principal)',
+              categoryId: 'vivienda_fijos',
+              estimatedAmount: 40000,
+              defaultPaymentMethod: 'bch_ctacte',
+              dayOfMonth: 2
+            },
+            {
+              id: 'fix_pac_metlife_2',
+              name: 'PAC Seguros de Vida (Adicional)',
+              categoryId: 'vivienda_fijos',
+              estimatedAmount: 10000,
+              defaultPaymentMethod: 'bch_ctacte',
+              dayOfMonth: 2
+            },
+            {
+              id: 'fix_khipu_servicios',
+              name: 'Khipu / GGCC / Servicios Online',
+              categoryId: 'vivienda_fijos',
+              estimatedAmount: 35000,
+              defaultPaymentMethod: 'bch_vista',
+              dayOfMonth: 4
+            }
+          ];
 
     let added = 0;
     detectedPacs.forEach((pac) => {
@@ -5803,6 +6206,8 @@ document.addEventListener('click', async (e) => {
           updatedAt: nowISO
         });
         added++;
+      } else {
+        exists.updatedAt = nowISO;
       }
     });
 
@@ -5922,7 +6327,8 @@ document.addEventListener('click', async (e) => {
     const rows = parseBankStatementText(
       reconcileState.rawText,
       activeYearMonth,
-      reconcileState.defaultSourceMethod
+      reconcileState.defaultSourceMethod,
+      { familyConfig: appState.familyConfig }
     );
     const monthTxs = (appState.transactions || []).filter((t) =>
       String(t.date || '').startsWith(activeYearMonth)
@@ -5934,7 +6340,11 @@ document.addEventListener('click', async (e) => {
       appState.transactions,
       appState.learnedContacts || {},
       appState.fixedTemplates || [],
-      { activeYearMonth, onlyActiveMonth: reconcileState.onlyActiveMonth }
+      {
+        activeYearMonth,
+        onlyActiveMonth: reconcileState.onlyActiveMonth,
+        familyConfig: appState.familyConfig
+      }
     );
     reconcileState.filterTab = 'review';
     showToast('🔍 Cartola ejemplo analizada: revisa la pestaña "Por Confirmar"', 'success');
@@ -5949,7 +6359,8 @@ document.addEventListener('click', async (e) => {
     const rows = parseBankStatementText(
       reconcileState.rawText,
       activeYearMonth,
-      reconcileState.defaultSourceMethod
+      reconcileState.defaultSourceMethod,
+      { familyConfig: appState.familyConfig }
     );
     if (rows.length === 0) {
       showToast('No se detectaron líneas válidas en la cartola', 'error');
@@ -5965,7 +6376,11 @@ document.addEventListener('click', async (e) => {
       appState.transactions,
       appState.learnedContacts || {},
       appState.fixedTemplates || [],
-      { activeYearMonth, onlyActiveMonth: reconcileState.onlyActiveMonth }
+      {
+        activeYearMonth,
+        onlyActiveMonth: reconcileState.onlyActiveMonth,
+        familyConfig: appState.familyConfig
+      }
     );
     const visibleRows = reconcileState.analyzedRows.filter(
       (r) => !reconcileState.onlyActiveMonth || !r.isPreviousMonth
@@ -5982,10 +6397,10 @@ document.addEventListener('click', async (e) => {
   if (action === 'ai-classify-statement') {
     if (!reconcileState.analyzedRows) return;
     try {
-      showToast('🤖 Consultando a Gemini 3.8 Flash...', 'success');
+      showToast('🤖 Consultando a Gemini 4 Hydrogen...', 'success');
       const apiKey = userPrefs.geminiApiKey || appState.sharedIntegrations?.geminiApiKey || '';
       await classifyStatementRowsWithGemini(reconcileState.analyzedRows, apiKey);
-      showToast('✨ Comercios clasificados con Gemini 3.8 Flash', 'success');
+      showToast('✨ Comercios clasificados con Gemini 4 Hydrogen', 'success');
       renderApp();
     } catch (err) {
       showToast(err.message || 'Error al clasificar con Gemini IA', 'error');
@@ -6073,6 +6488,9 @@ document.addEventListener('click', async (e) => {
               type: 'reimbursement',
               amount: effectiveAmount,
               grossInvoiceAmount: isViasInvoice ? row.amount : undefined,
+              viasPaidSiblings: isViasInvoice
+                ? { ...(row.viasPaidSiblings || { gabriel: true, natalia: true, daniel: true }) }
+                : undefined,
               categoryId: row.reimburseCategoryId || 'supermercado',
               paymentMethod: row.paymentMethod,
               author: userPrefs.activeAuthor || 'el',
@@ -6112,6 +6530,9 @@ document.addEventListener('click', async (e) => {
               type: 'income',
               amount: effectiveAmount,
               grossInvoiceAmount: isViasInvoice ? row.amount : undefined,
+              viasPaidSiblings: isViasInvoice
+                ? { ...(row.viasPaidSiblings || { gabriel: true, natalia: true, daniel: true }) }
+                : undefined,
               categoryId: 'sueldo_base',
               paymentMethod: row.paymentMethod,
               author: userPrefs.activeAuthor || 'el',
@@ -6144,6 +6565,9 @@ document.addEventListener('click', async (e) => {
               type: 'income',
               amount: effectiveAmount,
               grossInvoiceAmount: isViasInvoice ? row.amount : undefined,
+              viasPaidSiblings: isViasInvoice
+                ? { ...(row.viasPaidSiblings || { gabriel: true, natalia: true, daniel: true }) }
+                : undefined,
               categoryId: 'ingreso_extra',
               paymentMethod: row.paymentMethod,
               author: userPrefs.activeAuthor || 'el',
@@ -6277,7 +6701,7 @@ document.addEventListener('click', async (e) => {
       return;
     }
     try {
-      showToast('🔄 Sincronizando en vivo (Santiago ↔ Algarrobo)...', 'success');
+      showToast('🔄 Sincronizando en vivo (Multi-Dispositivo)...', 'success');
       const res = await syncFromCloudGoogleSheets(appState);
       if (res && res.state) {
         appState = res.state;
@@ -6292,13 +6716,22 @@ document.addEventListener('click', async (e) => {
 
   if (action === 'share-whatsapp-marie') {
     const rawInputUrl = extractWebhookUrl(document.getElementById('gsheets-url-input')?.value);
+    const pinEl = document.getElementById('sync-pin-input');
+    const pinVal = pinEl ? pinEl.value.trim() : (userPrefs.syncPin || appState.sharedIntegrations?.syncPin || '');
+    const nowISO = new Date().toISOString();
+    if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
+    if (pinEl) {
+      userPrefs.syncPin = pinVal;
+      appState.sharedIntegrations.syncPin = pinVal;
+      appState.sharedIntegrations.updatedAt = nowISO;
+    }
     if (rawInputUrl && rawInputUrl.startsWith('https://script.google.com/')) {
       userPrefs.googleSheetsWebhookUrl = rawInputUrl;
-      saveUserPrefs(userPrefs);
-      if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
       appState.sharedIntegrations.googleSheetsWebhookUrl = rawInputUrl;
-      saveState(appState, { skipCloudSync: true });
+      appState.sharedIntegrations.updatedAt = nowISO;
     }
+    saveUserPrefs(userPrefs);
+    saveState(appState, { skipCloudSync: true });
     const marieLink = buildMagicInstallLink('ella');
     const hasCloud = Boolean(
       userPrefs.googleSheetsWebhookUrl || appState.sharedIntegrations?.googleSheetsWebhookUrl
@@ -6313,7 +6746,7 @@ document.addEventListener('click', async (e) => {
       '1. Ábrelo en Safari',
       '2. Toca el botón *Compartir* (abajo al centro) y elige *"Agregar a inicio"*',
       hasCloud
-        ? '✨ Ya viene lista con tu nombre (👩🏻 Marie) y conectada en vivo conmigo entre Santiago y Algarrobo.'
+        ? '✨ Ya viene lista con tu nombre (👩🏻 Marie) y conectada en vivo conmigo en cualquier red.'
         : '✨ Ya viene lista con tu nombre (👩🏻 Marie).'
     ].join('\n');
     window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
@@ -6322,13 +6755,22 @@ document.addEventListener('click', async (e) => {
 
   if (action === 'copy-marie-link') {
     const rawInputUrl = extractWebhookUrl(document.getElementById('gsheets-url-input')?.value);
+    const pinEl = document.getElementById('sync-pin-input');
+    const pinVal = pinEl ? pinEl.value.trim() : (userPrefs.syncPin || appState.sharedIntegrations?.syncPin || '');
+    const nowISO = new Date().toISOString();
+    if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
+    if (pinEl) {
+      userPrefs.syncPin = pinVal;
+      appState.sharedIntegrations.syncPin = pinVal;
+      appState.sharedIntegrations.updatedAt = nowISO;
+    }
     if (rawInputUrl && rawInputUrl.startsWith('https://script.google.com/')) {
       userPrefs.googleSheetsWebhookUrl = rawInputUrl;
-      saveUserPrefs(userPrefs);
-      if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
       appState.sharedIntegrations.googleSheetsWebhookUrl = rawInputUrl;
-      saveState(appState, { skipCloudSync: true });
+      appState.sharedIntegrations.updatedAt = nowISO;
     }
+    saveUserPrefs(userPrefs);
+    saveState(appState, { skipCloudSync: true });
     const marieLink = buildMagicInstallLink('ella');
     try {
       await navigator.clipboard.writeText(marieLink);
@@ -6340,6 +6782,16 @@ document.addEventListener('click', async (e) => {
   }
 
   if (action === 'copy-mauricio-link') {
+    const pinEl = document.getElementById('sync-pin-input');
+    if (pinEl) {
+      const pinVal = pinEl.value.trim();
+      userPrefs.syncPin = pinVal;
+      saveUserPrefs(userPrefs);
+      if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
+      appState.sharedIntegrations.syncPin = pinVal;
+      appState.sharedIntegrations.updatedAt = new Date().toISOString();
+      saveState(appState, { skipCloudSync: true });
+    }
     const mauricioLink = buildMagicInstallLink('el');
     try {
       await navigator.clipboard.writeText(mauricioLink);
@@ -6352,14 +6804,25 @@ document.addEventListener('click', async (e) => {
 
   if (action === 'save-and-sync-up') {
     const url = extractWebhookUrl(document.getElementById('gsheets-url-input')?.value);
+    const pinEl = document.getElementById('sync-pin-input');
+    const pinVal = pinEl ? pinEl.value.trim() : (userPrefs.syncPin || appState.sharedIntegrations?.syncPin || '');
+    const nowISO = new Date().toISOString();
     userPrefs.googleSheetsWebhookUrl = url;
+    userPrefs.syncPin = pinVal;
     saveUserPrefs(userPrefs);
     if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
     appState.sharedIntegrations.googleSheetsWebhookUrl = url;
+    appState.sharedIntegrations.syncPin = pinVal;
+    appState.sharedIntegrations.updatedAt = nowISO;
     saveState(appState, { skipCloudSync: true });
 
     if (!url) {
-      showToast('URL vaciada. Operando en modo WiFi / local.', 'success');
+      showToast(
+        pinVal
+          ? '🔐 PIN familiar guardado. Operando en modo WiFi / local.'
+          : 'URL vaciada. Operando en modo WiFi / local.',
+        'success'
+      );
       renderApp();
       return;
     }
@@ -6380,6 +6843,14 @@ document.addEventListener('click', async (e) => {
       extractWebhookUrl(document.getElementById('gsheets-url-input')?.value) ||
       userPrefs.googleSheetsWebhookUrl ||
       appState.sharedIntegrations?.googleSheetsWebhookUrl;
+    const pinEl = document.getElementById('sync-pin-input');
+    if (pinEl) {
+      const pinVal = pinEl.value.trim();
+      userPrefs.syncPin = pinVal;
+      saveUserPrefs(userPrefs);
+      if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
+      appState.sharedIntegrations.syncPin = pinVal;
+    }
     if (!url) {
       showToast('Primero pega la URL de tu Google Apps Script', 'error');
       return;
@@ -6401,10 +6872,12 @@ document.addEventListener('click', async (e) => {
 
   if (action === 'save-gemini-key') {
     const key = document.getElementById('gemini-key-input')?.value?.trim() || '';
+    const nowISO = new Date().toISOString();
     userPrefs.geminiApiKey = key;
     saveUserPrefs(userPrefs);
     if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
     appState.sharedIntegrations.geminiApiKey = key;
+    appState.sharedIntegrations.updatedAt = nowISO;
     saveState(appState);
     showToast('🔑 Clave Gemini guardada y sincronizada en tus dispositivos familiares', 'success');
     renderApp();
@@ -6512,5 +6985,66 @@ window.addEventListener('DOMContentLoaded', async () => {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     runBackgroundSync(false);
+  }
+});
+
+// Capturar evento nativo de instalación PWA en Escritorio (Chrome/Edge Mac & Windows) y Android
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  if (!isUserTyping()) {
+    renderApp();
+  }
+});
+
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  isInstallGuideModalOpen = false;
+  showToast('🎉 ¡Finanzas Familiar instalada como App! Ya puedes abrirla directo desde tu Dock o Escritorio.', 'success');
+  renderApp();
+});
+
+// Monitorear estado Online / Offline en tiempo real para feedback inmediato en la app instalada
+window.addEventListener('online', () => {
+  isAppOnline = true;
+  if (!isUserTyping()) renderApp();
+  runBackgroundSync(false);
+});
+
+window.addEventListener('offline', () => {
+  isAppOnline = false;
+  showToast('📴 Sin internet: tus gastos se guardarán localmente y se sincronizarán al reconectar.', 'success');
+  if (!isUserTyping()) renderApp();
+});
+
+// Atajos de teclado de Escritorio (Escape para cerrar modales, Alt+1..5 para cambiar pestañas)
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (isInstallGuideModalOpen) {
+      isInstallGuideModalOpen = false;
+      renderApp();
+      return;
+    }
+    if (editingTxId) {
+      editingTxId = null;
+      renderApp();
+      return;
+    }
+  }
+
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !isUserTyping() && !editingTxId && !isInstallGuideModalOpen) {
+    const tabByKey = {
+      '1': 'register',
+      '2': 'budget',
+      '3': 'fixed',
+      '4': 'reconcile',
+      '5': 'cloud'
+    };
+    const nextTab = tabByKey[e.key];
+    if (nextTab && nextTab !== activeTab) {
+      e.preventDefault();
+      activeTab = nextTab;
+      renderApp();
+    }
   }
 });

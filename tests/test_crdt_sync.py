@@ -335,8 +335,78 @@ class TestCRDTMergeEngine(unittest.TestCase):
         self.assertEqual(btc_item["amountCLP"], 5250000)
         self.assertEqual(merged_ab["patrimonyItems"], merged_ba["patrimonyItems"])
 
+    def test_lww_tombstone_resurrection_and_iso_normalization(self):
+        """Verifica resurrección LWW-Element-Set (updatedAt > deletedAt) y normalización cronológica ISO (.sssZ vs Z)."""
+        # 1. Normalización ISO: 21:00:00.999Z es posterior a 21:00:00Z (aunque en ASCII 'Z' > '.')
+        state_sec = {
+            "transactions": [
+                {
+                    "id": "tx_iso",
+                    "date": "2026-11-14",
+                    "type": "expense",
+                    "amount": 10000,
+                    "note": "Sin milisegundos",
+                    "updatedAt": "2026-11-14T21:00:00Z",
+                }
+            ],
+            "demoCleared": True,
+        }
+        state_ms = {
+            "transactions": [
+                {
+                    "id": "tx_iso",
+                    "date": "2026-11-14",
+                    "type": "expense",
+                    "amount": 15000,
+                    "note": "Con 999 milisegundos (más reciente)",
+                    "updatedAt": "2026-11-14T21:00:00.999Z",
+                }
+            ],
+            "demoCleared": True,
+        }
+        merged_iso_ab = server.merge_family_states(state_sec, state_ms)
+        merged_iso_ba = server.merge_family_states(state_ms, state_sec)
+        self.assertEqual(merged_iso_ab["transactions"][0]["amount"], 15000)
+        self.assertEqual(merged_iso_ba["transactions"][0]["amount"], 15000)
+
+        # 2. Resurrección LWW: un movimiento/plantilla restaurado con updatedAt > deletedAt sobrevive y limpia el tombstone
+        state_old_delete = {
+            "transactions": [],
+            "deletedTransactionIds": {"tx_resurrect": "2026-11-14T10:00:00.000Z"},
+            "fixedTemplates": [],
+            "deletedFixedTemplateIds": {"fix_pac_augustar": "2026-11-14T10:00:00.000Z"},
+            "demoCleared": True,
+        }
+        state_undo_later = {
+            "transactions": [
+                {
+                    "id": "tx_resurrect",
+                    "date": "2026-11-14",
+                    "type": "expense",
+                    "amount": 29990,
+                    "updatedAt": "2026-11-14T10:05:00.000Z",
+                }
+            ],
+            "deletedTransactionIds": {},
+            "fixedTemplates": [
+                {
+                    "id": "fix_pac_augustar",
+                    "name": "PAC Seguros",
+                    "estimatedAmount": 49825,
+                    "updatedAt": "2026-11-14T10:05:00.000Z",
+                }
+            ],
+            "deletedFixedTemplateIds": {},
+            "demoCleared": True,
+        }
+        merged_res = server.merge_family_states(state_old_delete, state_undo_later)
+        self.assertEqual([t["id"] for t in merged_res["transactions"]], ["tx_resurrect"])
+        self.assertNotIn("tx_resurrect", merged_res["deletedTransactionIds"])
+        self.assertEqual([f["id"] for f in merged_res["fixedTemplates"]], ["fix_pac_augustar"])
+        self.assertNotIn("fix_pac_augustar", merged_res["deletedFixedTemplateIds"])
+
     def test_codebase_audit_invariants(self):
-        """Verifica que todos los hallazgos de la auditoría técnica estén corregidos en los módulos JS y Apps Script."""
+        """Verifica que todos los hallazgos de la auditoría técnica (Fase 1 y 2) estén corregidos en el código."""
         root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
         with open(os.path.join(root_dir, "src", "app.js"), "r", encoding="utf-8") as f:
@@ -349,6 +419,10 @@ class TestCRDTMergeEngine(unittest.TestCase):
         self.assertIn("renderPatrimonyVaultSection(", app_js)
         self.assertIn("preset-patrimony-btc", app_js)
         self.assertIn("export-json-backup", app_js)
+        self.assertIn("clearDemoTransactions(appState)", app_js)
+        self.assertNotIn("api.qrserver.com", app_js)
+        self.assertNotIn("192.168.100.84", app_js)
+        self.assertNotIn("Gemini 3.8", app_js)
 
         with open(os.path.join(root_dir, "src", "services", "storage.js"), "r", encoding="utf-8") as f:
             storage_js = f.read()
@@ -356,16 +430,39 @@ class TestCRDTMergeEngine(unittest.TestCase):
         self.assertIn("patrimonyItems", storage_js)
         self.assertIn("exportStateToJsonString", storage_js)
         self.assertIn("importStateFromJsonString", storage_js)
+        self.assertIn("normIso(", storage_js)
+        self.assertIn("isCloudStaticHost(", storage_js)
+        self.assertIn("X-Family-Pin", storage_js)
 
         with open(os.path.join(root_dir, "src", "services", "reconciler.js"), "r", encoding="utf-8") as f:
             reconciler_js = f.read()
         self.assertIn("matchFixedTemplateFromStatementRow", reconciler_js)
         self.assertIn("_occ", reconciler_js)
+        self.assertNotIn("00-138-06824-00", reconciler_js)
+        self.assertNotIn("00-000-44220-49", reconciler_js)
+
+        with open(os.path.join(root_dir, "src", "services", "geminiScanner.js"), "r", encoding="utf-8") as f:
+            gemini_js = f.read()
+        self.assertIn("@google/genai@3.2.0", gemini_js)
+        self.assertIn("gemini-4-hydrogen", gemini_js)
+        self.assertIn("store: false", gemini_js)
+
+        with open(os.path.join(root_dir, "src", "services", "excelExport.js"), "r", encoding="utf-8") as f:
+            excel_js = f.read()
+        self.assertIn("sanitizeSpreadsheetText(", excel_js)
+
+        with open(os.path.join(root_dir, "index.html"), "r", encoding="utf-8") as f:
+            index_html = f.read()
+        self.assertIn("xlsx-0.20.3", index_html)
+        self.assertIn('name="referrer" content="no-referrer"', index_html)
 
         with open(os.path.join(root_dir, "google-sheets-sync", "Code.gs"), "r", encoding="utf-8") as f:
             code_gs = f.read()
         self.assertIn("deletedPatrimonyIds", code_gs)
         self.assertIn("patrimonyItems", code_gs)
+        self.assertIn("DB_CHUNK_SIZE_ = 40000", code_gs)
+        self.assertIn("sanitizeCell_(", code_gs)
+        self.assertIn("isPinValid_(", code_gs)
 
         # Verificar sintaxis JavaScript real de todos los módulos frontend con JavaScriptCore (si está disponible)
         jsc_path = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
@@ -417,6 +514,151 @@ class TestCRDTMergeEngine(unittest.TestCase):
                     f"Syntax error in {js_file}: {res.stdout} {res.stderr}",
                 )
                 self.assertIn("OK", res.stdout, f"Syntax check failed for {js_file}: {res.stdout}")
+
+    def test_fase3_financial_engine_and_reconciler_behavior(self):
+        """Ejecuta pruebas funcionales reales en JavaScriptCore sobre el motor financiero, conciliador y exportador Excel (Fase 3)."""
+        jsc_path = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+        if not os.path.exists(jsc_path):
+            self.skipTest("JavaScriptCore no disponible")
+
+        import re
+        import subprocess
+
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        def strip_esm(filepath):
+            with open(filepath, "r", encoding="utf-8") as f:
+                code = f.read()
+            out = []
+            skip = False
+            for line in code.splitlines():
+                if skip:
+                    if "from " in line:
+                        skip = False
+                    continue
+                if re.match(r"^\s*import\b", line):
+                    if "from " not in line:
+                        skip = True
+                    continue
+                l2 = re.sub(r"^(\s*)export\s+default\s+", r"\1", line)
+                l2 = re.sub(r"^(\s*)export\s+(async\s+function|function|const|let|var|class)\b", r"\1\2", l2)
+                l2 = re.sub(r"^(\s*)export\s*\{[^}]*\};?", r"\1", l2)
+                out.append(l2)
+            return "\n".join(out)
+
+        defaults_code = strip_esm(os.path.join(root_dir, "src", "data", "defaults.js"))
+        engine_code = strip_esm(os.path.join(root_dir, "src", "domain", "financialEngine.js"))
+        reconciler_code = strip_esm(os.path.join(root_dir, "src", "services", "reconciler.js"))
+        excel_code = strip_esm(os.path.join(root_dir, "src", "services", "excelExport.js"))
+
+        # Evitar colisión de DEFAULT_CATEGORIES entre defaults.js y financialEngine.js en el mismo scope
+        engine_code_scoped = engine_code.replace("const DEFAULT_CATEGORIES = FALLBACK_CATEGORIES;", "")
+
+        test_script = f"""
+        {defaults_code}
+        {engine_code_scoped}
+        {reconciler_code}
+        {excel_code}
+
+        function assertEq(actual, expected, msg) {{
+          if (actual !== expected) {{
+            throw new Error(msg + " — esperado: " + JSON.stringify(expected) + ", recibido: " + JSON.stringify(actual));
+          }}
+        }}
+
+        // 1. A-03.1: Escudo CMR y Cuenta Mujer con reimbursement y loan_given
+        const stateCmr = {{
+          monthlyBudgets: {{ "2026-11": {{ incomeTarget: 2800000, savingsGoal: 300000, categories: {{}} }} }},
+          transactions: [
+            {{ id: "t1", date: "2026-11-05", type: "expense", amount: 50000, categoryId: "supermercado", paymentMethod: "cmr_falabella" }},
+            {{ id: "t2", date: "2026-11-06", type: "loan_given", amount: 20000, categoryId: "prestamo_encargo", paymentMethod: "cmr_falabella", note: "Cena amigo (Por cobrar)" }},
+            {{ id: "t3", date: "2026-11-08", type: "reimbursement", amount: 15000, categoryId: "supermercado", paymentMethod: "cmr_falabella", note: "Devolución compra CMR" }},
+            {{ id: "t4", date: "2026-11-02", type: "transfer_wife", amount: 300000, paymentMethod: "bch_ctacte" }},
+            {{ id: "t5", date: "2026-11-04", type: "expense", amount: 40000, categoryId: "hija", paymentMethod: "cuenta_mujer" }},
+            {{ id: "t6", date: "2026-11-09", type: "reimbursement", amount: 10000, categoryId: "hija", paymentMethod: "cuenta_mujer" }}
+          ]
+        }};
+        const sum1 = calculateMonthlyFinancialSummary(stateCmr, "2026-11", "2026-11-15");
+        assertEq(sum1.cmrSpent, 55000, "cmrSpent debe sumar expense+loan_given y restar reimbursement CMR");
+        assertEq(sum1.cmrNetReserve, 55000, "cmrNetReserve debe reflejar el neto CMR");
+        assertEq(sum1.spentByWife, 30000, "spentByWife debe descontar reembolsos en Cuenta Mujer");
+        assertEq(sum1.wifeRemainingBalance, 270000, "wifeRemainingBalance debe ser 270.000");
+
+        const wb1 = buildExcelWorkbookData(stateCmr, "2026-11");
+        assertEq(wb1.metrics.cmrShield.cmrSpentThisMonth, 55000, "Excel cmrSpentThisMonth debe coincidir con motor financiero");
+        assertEq(wb1.metrics.wifeAccount.spentByWifeThisMonth, 30000, "Excel spentByWifeThisMonth debe coincidir con motor financiero");
+
+        // 2. A-03.4: Libro de préstamos limpia 'TEF DE:' y no pierde cobros en la misma fecha
+        const ledger = calculateLoansLedger([
+          {{ id: "l1", date: "2026-11-10", createdAt: "2026-11-10T15:00:00Z", type: "loan_collected", amount: 25000, note: "TEF DE: PEDRO SOTO" }},
+          {{ id: "l2", date: "2026-11-10", createdAt: "2026-11-10T10:00:00Z", type: "loan_given", amount: 25000, note: "TEF A: PEDRO SOTO" }}
+        ]);
+        assertEq(ledger.totalOwedToUs, 0, "Préstamo y cobro del mismo día deben saldarse a $0");
+        assertEq(ledger.contacts[0].name, "Pedro Soto", "Debe extraer Pedro Soto sin prefijo Tef De");
+
+        // 3. A-03.3: clonePreviousMonthBudget preserva lockedCategories y applyDynamicAnnualSubscriptionsToMonthBudget preserva extraBudgetDelta
+        const stateClone = {{
+          categories: DEFAULT_CATEGORIES,
+          monthlyBudgets: {{
+            "2026-10": {{
+              incomeTarget: 2800000,
+              savingsGoal: 300000,
+              categories: {{ supermercado: 500000, vivienda_fijos: 900000, suscripciones_anuales: 120000 }},
+              lockedCategories: {{ vivienda_fijos: true }}
+            }}
+          }},
+          annualSubscriptions: [],
+          transactions: []
+        }};
+        clonePreviousMonthBudget(stateClone, "2026-11");
+        assertEq(Boolean(stateClone.monthlyBudgets["2026-11"].lockedCategories.vivienda_fijos), true, "Debe conservar pin de vivienda_fijos");
+        assertEq(stateClone.monthlyBudgets["2026-11"].categories.suscripciones_anuales, 0, "No debe arrastrar suscripciones_anuales del mes previo si en 2026-11 no vencen");
+
+        // 4. A-04.1, A-04.3, A-04.4, A-04.5: Conciliador CSV con comillas, neighborBefore objeto, medio de pago y Vías SpA
+        const csvQuoted = 'Fecha,Descripcion,Cargo,Abono\\n10/11/2026,"COMPRA SUPERMERCADO LIDER","$12,500","0"\\n11/11/2026,"FARMACIA CRUZ VERDE","$8,900","0"';
+        const parsedCsv = parseBankStatementText(csvQuoted, "2026-11", "cmr_falabella");
+        assertEq(parsedCsv.length, 2, "Debe parsear 2 filas CSV con comillas");
+        assertEq(parsedCsv[0].amount, 12500, "Debe parsear $12,500 como 12500");
+        assertEq(parsedCsv[1].neighborBefore.date, "2026-11-10", "neighborBefore debe exponer .date");
+        assertEq(parsedCsv[1].neighborBefore.amount, 12500, "neighborBefore debe exponer .amount");
+
+        // No cruzar gasto en efectivo con compra CMR 4 días después
+        const recMismatchPm = reconcileStatementRows(
+          [{{ date: "2026-11-10", description: "TIENDA X", amount: 20500, flow: "out", paymentMethod: "cmr_falabella" }}],
+          [{{ id: "tx_cash", date: "2026-11-06", type: "expense", amount: 20000, paymentMethod: "efectivo", note: "Feria efectivo" }}],
+          "Marie",
+          [{{ id: "tx_cash", date: "2026-11-06", type: "expense", amount: 20000, paymentMethod: "efectivo", note: "Feria efectivo" }}]
+        );
+        assertEq(recMismatchPm[0].status, "forgotten_new", "Un gasto en efectivo de hace 4 días no debe absorber una compra en CMR");
+
+        // Re-conciliación Vías SpA neutraliza traspasos a socios aunque la factura ya esté en el historial
+        const viasSettlement = calculateViasInvoiceSettlement(1190000, {{ gabriel: true, natalia: true, daniel: true }});
+        const existingViasTx = {{
+          id: "tx_vias_done",
+          date: "2026-11-05",
+          type: "income",
+          amount: viasSettlement.netCashForUser,
+          grossInvoiceAmount: 1190000,
+          viasPaidSiblings: {{ gabriel: true, natalia: true, daniel: true }},
+          note: "Abono Vías SpA (Factura Vías SpA)"
+        }};
+        const secondUploadRows = reconcileStatementRows(
+          [
+            {{ date: "2026-11-06", description: "Traspaso A: Gabriel Socio", amount: viasSettlement.gabrielShare, flow: "out", paymentMethod: "bch_ctacte" }}
+          ],
+          [existingViasTx],
+          "Marie",
+          [existingViasTx]
+        );
+        assertEq(secondUploadRows[0].status, "internal", "El pago al socio debe seguir neutralizado como internal en una segunda cartola");
+        assertEq(secondUploadRows[0].internalType, "vias_shareholder_payout", "Debe marcarse como vias_shareholder_payout");
+
+        print("FASE3_OK");
+        """
+
+        res = subprocess.run([jsc_path, "-e", test_script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"Error en pruebas Fase 3 JSC: {res.stdout} {res.stderr}")
+        self.assertIn("FASE3_OK", res.stdout)
 
 
 class TestFinanzasHTTPServer(unittest.TestCase):
@@ -543,6 +785,175 @@ class TestFinanzasHTTPServer(unittest.TestCase):
         status_list, list_res = self._post_raw("/api/state", b"[1, 2, 3]")
         self.assertEqual(status_list, 400)
         self.assertEqual(list_res["status"], "error")
+
+    def test_security_path_allowlist_cors_and_pin_protection(self):
+        """Verifica bloqueo de rutas privadas (/data, /.git, /server.py), filtro Origin y autenticación X-Family-Pin."""
+        # 1. Bloqueo de rutas sensibles en servidor estático
+        for forbidden_path in ("/data/family_state.json", "/.git/config", "/server.py", "/tests/test_crdt_sync.py"):
+            req = Request(f"{self.base_url}{forbidden_path}", method="GET")
+            try:
+                with urlopen(req, timeout=5) as resp:
+                    self.fail(f"Se esperaba 403 para {forbidden_path}, pero respondió {resp.status}")
+            except HTTPError as err:
+                self.assertEqual(err.code, 403)
+
+        # 2. Permitir plantilla pública Code.gs para el botón de copiar código
+        with urlopen(f"{self.base_url}/google-sheets-sync/Code.gs", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+
+        # 3. Bloqueo de Origin externo no autorizado (CSRF/CORS)
+        evil_req = Request(
+            f"{self.base_url}/api/state",
+            headers={"Origin": "https://evil-attacker.example.com"},
+            method="GET",
+        )
+        try:
+            with urlopen(evil_req, timeout=5) as resp:
+                self.fail(f"Se esperaba 403 para Origin malicioso, pero respondió {resp.status}")
+        except HTTPError as err:
+            self.assertEqual(err.code, 403)
+
+        # 4. Protección por PIN Familiar (syncPin)
+        pin_payload = {
+            "payload": {
+                "version": 3,
+                "demoCleared": True,
+                "sharedIntegrations": {
+                    "syncPin": "2468",
+                    "updatedAt": "2026-11-14T22:00:00.000Z",
+                },
+                "transactions": [],
+            }
+        }
+        status_init, _ = self._post_raw("/api/state", json.dumps(pin_payload).encode("utf-8"))
+        self.assertEqual(status_init, 200)
+
+        # Sin PIN -> 403
+        try:
+            with urlopen(f"{self.base_url}/api/state", timeout=5) as resp:
+                self.fail(f"Se esperaba 403 sin X-Family-Pin, pero respondió {resp.status}")
+        except HTTPError as err:
+            self.assertEqual(err.code, 403)
+
+        # Con PIN incorrecto -> 403
+        wrong_pin_req = Request(
+            f"{self.base_url}/api/state",
+            headers={"X-Family-Pin": "9999"},
+            method="GET",
+        )
+        try:
+            with urlopen(wrong_pin_req, timeout=5) as resp:
+                self.fail(f"Se esperaba 403 con PIN incorrecto, pero respondió {resp.status}")
+        except HTTPError as err:
+            self.assertEqual(err.code, 403)
+
+        # Con PIN correcto -> 200
+        ok_pin_req = Request(
+            f"{self.base_url}/api/state",
+            headers={"X-Family-Pin": "2468"},
+            method="GET",
+        )
+        with urlopen(ok_pin_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(body["status"], "ok")
+
+    def test_pwa_desktop_and_iphone_readiness(self):
+        """Verifica manifest.json, íconos PNG reales (180/192/512), SheetJS offline, sw.js y rutas estáticas PWA."""
+        import re
+        import struct
+
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        def read_png_dimensions(filepath):
+            with open(filepath, "rb") as pf:
+                sig = pf.read(8)
+                self.assertEqual(sig, b"\x89PNG\r\n\x1a\n", f"Firma PNG inválida en {filepath}")
+                _len, chunk_type = struct.unpack(">I4s", pf.read(8))
+                self.assertEqual(chunk_type, b"IHDR", f"Chunk IHDR faltante en {filepath}")
+                w, h = struct.unpack(">II", pf.read(8))
+                return w, h
+
+        # 1. Validar manifest.json
+        manifest_path = os.path.join(root_dir, "manifest.json")
+        with open(manifest_path, "r", encoding="utf-8") as mf:
+            manifest = json.load(mf)
+
+        self.assertEqual(manifest.get("display"), "standalone")
+        self.assertTrue(manifest.get("id"))
+        self.assertTrue(manifest.get("start_url"))
+        self.assertTrue(manifest.get("scope"))
+        self.assertGreaterEqual(len(manifest.get("shortcuts", [])), 2)
+
+        icons = manifest.get("icons", [])
+        png_sizes_seen = set()
+        has_maskable = False
+        for icon in icons:
+            rel = icon["src"].lstrip("./")
+            full_icon = os.path.join(root_dir, rel)
+            self.assertTrue(os.path.isfile(full_icon), f"Ícono faltante en disco: {rel}")
+            if icon.get("type") == "image/png":
+                w, h = read_png_dimensions(full_icon)
+                expected = f"{w}x{h}"
+                self.assertEqual(icon.get("sizes"), expected, f"Tamaño PNG no coincide para {rel}")
+                png_sizes_seen.add((w, h))
+                if "maskable" in str(icon.get("purpose", "")):
+                    has_maskable = True
+
+        self.assertIn((192, 192), png_sizes_seen)
+        self.assertIn((512, 512), png_sizes_seen)
+        self.assertTrue(has_maskable, "Se requiere un ícono maskable 512x512 para escritorio/móvil")
+
+        # 2. Validar apple-touch-icon 180x180, favicon 32x32 y SheetJS local
+        apple_icon = os.path.join(root_dir, "assets", "icons", "apple-touch-icon-180.png")
+        self.assertEqual(read_png_dimensions(apple_icon), (180, 180))
+        favicon_32 = os.path.join(root_dir, "assets", "icons", "icon-32.png")
+        self.assertEqual(read_png_dimensions(favicon_32), (32, 32))
+
+        xlsx_local = os.path.join(root_dir, "vendor", "xlsx-0.20.3.full.min.js")
+        self.assertTrue(os.path.isfile(xlsx_local))
+        self.assertGreater(os.path.getsize(xlsx_local), 100_000)
+
+        # 3. Validar index.html y sw.js (todos los ASSETS precacheados existen en disco)
+        with open(os.path.join(root_dir, "index.html"), "r", encoding="utf-8") as hf:
+            index_html = hf.read()
+        self.assertIn('rel="apple-touch-icon"', index_html)
+        self.assertIn("./assets/icons/apple-touch-icon-180.png", index_html)
+        self.assertIn("./vendor/xlsx-0.20.3.full.min.js", index_html)
+        self.assertIn('name="mobile-web-app-capable" content="yes"', index_html)
+
+        with open(os.path.join(root_dir, "sw.js"), "r", encoding="utf-8") as sf:
+            sw_js = sf.read()
+        assets_match = re.search(r"const ASSETS\s*=\s*\[(.*?)\];", sw_js, re.S)
+        self.assertIsNotNone(assets_match, "No se encontró const ASSETS en sw.js")
+        asset_paths = re.findall(r"'([^']+)'", assets_match.group(1))
+        self.assertIn("./vendor/xlsx-0.20.3.full.min.js", asset_paths)
+        self.assertIn("./assets/icons/icon-192.png", asset_paths)
+        self.assertIn("./assets/icons/apple-touch-icon-180.png", asset_paths)
+        for asset in asset_paths:
+            if asset == "./":
+                continue
+            rel_asset = asset.lstrip("./")
+            self.assertTrue(
+                os.path.isfile(os.path.join(root_dir, rel_asset)),
+                f"Asset precacheado en sw.js no existe en disco: {asset}",
+            )
+
+        # 4. Verificar que server.py entrega todos los assets PWA con HTTP 200
+        for public_path in (
+            "/manifest.json",
+            "/sw.js",
+            "/assets/icons/icon.svg",
+            "/assets/icons/icon-32.png",
+            "/assets/icons/icon-192.png",
+            "/assets/icons/icon-512.png",
+            "/assets/icons/icon-maskable-512.png",
+            "/assets/icons/apple-touch-icon-180.png",
+            "/vendor/xlsx-0.20.3.full.min.js",
+        ):
+            with urlopen(f"{self.base_url}{public_path}", timeout=5) as resp:
+                self.assertEqual(resp.status, 200, f"Ruta PWA falló en server.py: {public_path}")
+                self.assertGreater(len(resp.read()), 0)
 
 
 if __name__ == "__main__":

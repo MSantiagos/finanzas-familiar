@@ -9,15 +9,42 @@ cuando ambos registran gastos al mismo tiempo.
 from datetime import datetime, timezone
 import json
 import os
+import re
+import shutil
 import socket
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 STATE_FILE = os.path.join(DATA_DIR, "family_state.json")
 STATE_LOCK = threading.Lock()
+MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MB máximo por petición POST
+
+ALLOWED_ORIGIN_RE = re.compile(
+    r"^https?://(?:"
+    r"localhost|127\.0\.0\.1|\[::1\]|"
+    r"192\.168\.\d{1,3}\.\d{1,3}|"
+    r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+    r"172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|"
+    r"[a-zA-Z0-9_-]+\.local"
+    r")(?::\d+)?$"
+    r"|^https://msantiagos\.github\.io$",
+    re.IGNORECASE,
+)
+
+ALLOWED_ROOT_STATIC_FILES = {
+    "/",
+    "/index.html",
+    "/styles.css",
+    "/manifest.json",
+    "/sw.js",
+    "/favicon.ico",
+    "/google-sheets-sync/Code.gs",
+}
+ALLOWED_STATIC_PREFIXES = ("/src/", "/vendor/", "/assets/")
+ALLOWED_STATIC_EXTENSIONS = (".html", ".css", ".js", ".mjs", ".json", ".svg", ".png", ".ico", ".woff2")
 
 DEFAULT_FIXED_ORDER = [
     "fix_arriendo",
@@ -57,12 +84,28 @@ def get_local_ip():
 
 
 def iso_now():
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _norm_iso(val):
+    raw = str(val or "").strip()
+    if not raw:
+        return ""
+    try:
+        normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    except Exception:
+        return raw
 
 
 def _merge_two_transactions(prev, cand):
-    prev_stamp = str(prev.get("updatedAt") or prev.get("createdAt") or "")
-    cand_stamp = str(cand.get("updatedAt") or cand.get("createdAt") or "")
+    prev_stamp = _norm_iso(prev.get("updatedAt") or prev.get("createdAt") or "")
+    cand_stamp = _norm_iso(cand.get("updatedAt") or cand.get("createdAt") or "")
     prev_rec = bool(prev.get("reconciled"))
     cand_rec = bool(cand.get("reconciled"))
 
@@ -107,8 +150,8 @@ def merge_family_states(existing, incoming):
     # 1. Fusionar registro de eliminados (tombstones: { tx_id: iso_timestamp })
     deleted_map = dict(existing.get("deletedTransactionIds") or {})
     for tx_id, del_ts in (incoming.get("deletedTransactionIds") or {}).items():
-        prev_ts = str(deleted_map.get(tx_id, "") or "")
-        if not prev_ts or str(del_ts) >= prev_ts:
+        prev_ts = _norm_iso(deleted_map.get(tx_id, "") or "")
+        if not prev_ts or _norm_iso(del_ts) >= prev_ts:
             deleted_map[tx_id] = del_ts
 
     # 2. Propagar limpieza de demostración (demoCleared)
@@ -124,7 +167,7 @@ def merge_family_states(existing, incoming):
         or (has_demo_incoming and isinstance(existing.get("transactions"), list) and not has_demo_existing)
     )
 
-    # 3. Fusionar transacciones por ID (gana el updatedAt/createdAt más reciente, preserva reconciled y respeta tombstones)
+    # 3. Fusionar transacciones por ID (gana el updatedAt/createdAt más reciente, preserva reconciled y respeta tombstones LWW)
     tx_by_id = {}
     for tx in existing_txs + incoming_txs:
         if not isinstance(tx, dict):
@@ -133,7 +176,12 @@ def merge_family_states(existing, incoming):
         if not tx_id:
             continue
         if tx_id in deleted_map:
-            continue
+            tx_stamp = _norm_iso(tx.get("updatedAt") or tx.get("createdAt") or "")
+            del_stamp = _norm_iso(deleted_map.get(tx_id) or "")
+            if tx_stamp and del_stamp and tx_stamp > del_stamp:
+                del deleted_map[tx_id]
+            else:
+                continue
         if demo_cleared and tx.get("isDemo"):
             continue
         prev = tx_by_id.get(tx_id)
@@ -159,8 +207,8 @@ def merge_family_states(existing, incoming):
         if not isinstance(prev_c, dict) or not isinstance(cval, dict):
             learned_contacts[ck] = cval
         else:
-            prev_u = str(prev_c.get("updatedAt") or "")
-            next_u = str(cval.get("updatedAt") or "")
+            prev_u = _norm_iso(prev_c.get("updatedAt") or "")
+            next_u = _norm_iso(cval.get("updatedAt") or "")
             if next_u >= prev_u:
                 learned_contacts[ck] = cval
 
@@ -173,25 +221,31 @@ def merge_family_states(existing, incoming):
             monthly_budgets[ym] = dict(cfg)
         else:
             prev_cfg = monthly_budgets[ym]
-            prev_u = str(prev_cfg.get("updatedAt") or "")
-            new_u = str(cfg.get("updatedAt") or "")
+            prev_u = _norm_iso(prev_cfg.get("updatedAt") or "")
+            new_u = _norm_iso(cfg.get("updatedAt") or "")
             prev_cats = dict(prev_cfg.get("categories") or {})
             new_cats = dict(cfg.get("categories") or {})
             prev_locks = dict(prev_cfg.get("lockedCategories") or {})
             new_locks = dict(cfg.get("lockedCategories") or {})
-            lock_u_prev = str(prev_cfg.get("lockedCategoriesUpdatedAt") or prev_u or "")
-            lock_u_new = str(cfg.get("lockedCategoriesUpdatedAt") or new_u or "")
+            lock_u_prev = _norm_iso(prev_cfg.get("lockedCategoriesUpdatedAt") or prev_cfg.get("updatedAt") or "")
+            lock_u_new = _norm_iso(cfg.get("lockedCategoriesUpdatedAt") or cfg.get("updatedAt") or "")
 
             if lock_u_new > lock_u_prev:
                 merged_locks = new_locks
-                merged_lock_u = cfg.get("lockedCategoriesUpdatedAt") or new_u
+                merged_lock_u = cfg.get("lockedCategoriesUpdatedAt") or cfg.get("updatedAt") or ""
             elif lock_u_prev > lock_u_new:
                 merged_locks = prev_locks
-                merged_lock_u = prev_cfg.get("lockedCategoriesUpdatedAt") or prev_u
+                merged_lock_u = prev_cfg.get("lockedCategoriesUpdatedAt") or prev_cfg.get("updatedAt") or ""
             else:
                 merged_locks = dict(prev_locks)
                 merged_locks.update(new_locks)
-                merged_lock_u = prev_cfg.get("lockedCategoriesUpdatedAt") or cfg.get("lockedCategoriesUpdatedAt") or prev_u or new_u
+                merged_lock_u = (
+                    prev_cfg.get("lockedCategoriesUpdatedAt")
+                    or cfg.get("lockedCategoriesUpdatedAt")
+                    or prev_cfg.get("updatedAt")
+                    or cfg.get("updatedAt")
+                    or ""
+                )
 
             if new_u >= prev_u:
                 merged_cats = dict(prev_cats)
@@ -243,11 +297,11 @@ def merge_family_states(existing, incoming):
                     m_cats[cid] = c_def.get("defaultBudget", 50000)
             m_cfg["categories"] = m_cats
 
-    # 6. Fusionar plantillas de gastos fijos por ID (respetando deletedFixedTemplateIds)
+    # 6. Fusionar plantillas de gastos fijos por ID (respetando deletedFixedTemplateIds LWW)
     deleted_fixed = dict(existing.get("deletedFixedTemplateIds") or {})
     for f_id, del_ts in (incoming.get("deletedFixedTemplateIds") or {}).items():
-        prev_ts = str(deleted_fixed.get(f_id, "") or "")
-        if not prev_ts or str(del_ts) >= prev_ts:
+        prev_ts = _norm_iso(deleted_fixed.get(f_id, "") or "")
+        if not prev_ts or _norm_iso(del_ts) >= prev_ts:
             deleted_fixed[f_id] = del_ts
 
     tpl_by_id = {}
@@ -256,15 +310,20 @@ def merge_family_states(existing, incoming):
             continue
         tid = t["id"]
         if tid in deleted_fixed:
-            continue
+            tpl_stamp = _norm_iso(t.get("updatedAt") or t.get("createdAt") or "")
+            del_stamp = _norm_iso(deleted_fixed.get(tid) or "")
+            if tpl_stamp and del_stamp and tpl_stamp > del_stamp:
+                del deleted_fixed[tid]
+            else:
+                continue
         norm_t = dict(t)
         if tid == "fix_suscripciones" and norm_t.get("categoryId") == "gustos_personales":
             norm_t["categoryId"] = "suscripciones"
         if tid not in tpl_by_id:
             tpl_by_id[tid] = norm_t
         else:
-            prev_u = str(tpl_by_id[tid].get("updatedAt") or "")
-            new_u = str(norm_t.get("updatedAt") or "")
+            prev_u = _norm_iso(tpl_by_id[tid].get("updatedAt") or "")
+            new_u = _norm_iso(norm_t.get("updatedAt") or "")
             if new_u >= prev_u:
                 tpl_by_id[tid] = norm_t
 
@@ -273,8 +332,8 @@ def merge_family_states(existing, incoming):
     # 6b. Fusionar Bóveda de Patrimonio Intocable (patrimonyItems + deletedPatrimonyIds)
     deleted_patrimony = dict(existing.get("deletedPatrimonyIds") or {})
     for p_id, del_ts in (incoming.get("deletedPatrimonyIds") or {}).items():
-        prev_ts = str(deleted_patrimony.get(p_id, "") or "")
-        if not prev_ts or str(del_ts) >= prev_ts:
+        prev_ts = _norm_iso(deleted_patrimony.get(p_id, "") or "")
+        if not prev_ts or _norm_iso(del_ts) >= prev_ts:
             deleted_patrimony[p_id] = del_ts
 
     pat_by_id = {}
@@ -283,12 +342,17 @@ def merge_family_states(existing, incoming):
             continue
         pid = item["id"]
         if pid in deleted_patrimony:
-            continue
+            item_stamp = _norm_iso(item.get("updatedAt") or item.get("createdAt") or "")
+            del_stamp = _norm_iso(deleted_patrimony.get(pid) or "")
+            if item_stamp and del_stamp and item_stamp > del_stamp:
+                del deleted_patrimony[pid]
+            else:
+                continue
         if pid not in pat_by_id:
             pat_by_id[pid] = dict(item)
         else:
-            prev_u = str(pat_by_id[pid].get("updatedAt") or pat_by_id[pid].get("createdAt") or "")
-            new_u = str(item.get("updatedAt") or item.get("createdAt") or "")
+            prev_u = _norm_iso(pat_by_id[pid].get("updatedAt") or pat_by_id[pid].get("createdAt") or "")
+            new_u = _norm_iso(item.get("updatedAt") or item.get("createdAt") or "")
             if new_u >= prev_u:
                 merged_item = dict(pat_by_id[pid])
                 merged_item.update(item)
@@ -296,7 +360,10 @@ def merge_family_states(existing, incoming):
 
     merged_patrimony = sorted(
         pat_by_id.values(),
-        key=lambda x: (-float(x.get("amount") or 0), str(x.get("id") or "")),
+        key=lambda x: (
+            -float(x.get("amountCLP") if x.get("amountCLP") is not None else (x.get("amount") or 0)),
+            str(x.get("id") or ""),
+        ),
     )
 
     # 6c. Fusionar familyConfig por updatedAt
@@ -304,8 +371,8 @@ def merge_family_states(existing, incoming):
     incoming_fc = incoming.get("familyConfig") if isinstance(incoming.get("familyConfig"), dict) else None
     merged_fc = incoming_fc or existing_fc
     if existing_fc and incoming_fc:
-        fc_u_exist = str(existing_fc.get("updatedAt") or "")
-        fc_u_inc = str(incoming_fc.get("updatedAt") or "")
+        fc_u_exist = _norm_iso(existing_fc.get("updatedAt") or "")
+        fc_u_inc = _norm_iso(incoming_fc.get("updatedAt") or "")
         if fc_u_exist and fc_u_inc:
             merged_fc = incoming_fc if fc_u_inc >= fc_u_exist else existing_fc
         elif fc_u_exist and not fc_u_inc:
@@ -316,8 +383,8 @@ def merge_family_states(existing, incoming):
     # 6d. Fusionar Suscripciones Anuales Dinámicas (annualSubscriptions + deletedAnnualSubscriptionIds)
     deleted_annual = dict(existing.get("deletedAnnualSubscriptionIds") or {})
     for sub_id, del_ts in (incoming.get("deletedAnnualSubscriptionIds") or {}).items():
-        prev_ts = str(deleted_annual.get(sub_id, "") or "")
-        if not prev_ts or str(del_ts) >= prev_ts:
+        prev_ts = _norm_iso(deleted_annual.get(sub_id, "") or "")
+        if not prev_ts or _norm_iso(del_ts) >= prev_ts:
             deleted_annual[sub_id] = del_ts
 
     annual_by_id = {}
@@ -326,12 +393,17 @@ def merge_family_states(existing, incoming):
             continue
         sid = sub["id"]
         if sid in deleted_annual:
-            continue
+            sub_stamp = _norm_iso(sub.get("updatedAt") or sub.get("createdAt") or "")
+            del_stamp = _norm_iso(deleted_annual.get(sid) or "")
+            if sub_stamp and del_stamp and sub_stamp > del_stamp:
+                del deleted_annual[sid]
+            else:
+                continue
         if sid not in annual_by_id:
             annual_by_id[sid] = dict(sub)
         else:
-            prev_u = str(annual_by_id[sid].get("updatedAt") or annual_by_id[sid].get("createdAt") or "")
-            new_u = str(sub.get("updatedAt") or sub.get("createdAt") or "")
+            prev_u = _norm_iso(annual_by_id[sid].get("updatedAt") or annual_by_id[sid].get("createdAt") or "")
+            new_u = _norm_iso(sub.get("updatedAt") or sub.get("createdAt") or "")
             if new_u >= prev_u:
                 merged_sub = dict(annual_by_id[sid])
                 merged_sub.update(sub)
@@ -342,13 +414,22 @@ def merge_family_states(existing, incoming):
         key=lambda x: (int(x.get("billingMonth") or 1), str(x.get("name") or ""), str(x.get("id") or "")),
     )
 
-    # 7. Fusionar integraciones compartidas conservando claves no vacías
+    # 7. Fusionar integraciones compartidas (con soporte LWW por updatedAt para permitir rotación/limpieza)
+    si_exist = existing.get("sharedIntegrations") if isinstance(existing.get("sharedIntegrations"), dict) else {}
+    si_inc = incoming.get("sharedIntegrations") if isinstance(incoming.get("sharedIntegrations"), dict) else {}
+    si_u_exist = _norm_iso(si_exist.get("updatedAt") or "")
+    si_u_inc = _norm_iso(si_inc.get("updatedAt") or "")
+
     shared_integrations = {
         "googleSheetsWebhookUrl": "",
         "geminiApiKey": "",
     }
-    for src in (existing.get("sharedIntegrations") or {}, incoming.get("sharedIntegrations") or {}):
-        if isinstance(src, dict):
+    if si_u_exist and si_u_inc:
+        first_si, second_si = (si_exist, si_inc) if si_u_inc >= si_u_exist else (si_inc, si_exist)
+        shared_integrations.update(first_si)
+        shared_integrations.update(second_si)
+    else:
+        for src in (si_exist, si_inc):
             for k, v in src.items():
                 if v is not None and str(v).strip() != "":
                     shared_integrations[k] = v
@@ -360,9 +441,12 @@ def merge_family_states(existing, incoming):
     if shared_integrations.get("googleSheetsWebhookUrl") and not shared_integrations.get("googleSheetsUrl"):
         shared_integrations["googleSheetsUrl"] = shared_integrations["googleSheetsWebhookUrl"]
 
-    existing_last = str(existing.get("lastUpdated") or "")
-    incoming_last = str(incoming.get("lastUpdated") or "")
-    latest_stamp = max(existing_last, incoming_last)
+    existing_last = _norm_iso(existing.get("lastUpdated") or "")
+    incoming_last = _norm_iso(incoming.get("lastUpdated") or "")
+    if incoming_last >= existing_last:
+        latest_stamp = incoming.get("lastUpdated") or existing.get("lastUpdated")
+    else:
+        latest_stamp = existing.get("lastUpdated") or incoming.get("lastUpdated")
 
     merged = dict(existing)
     merged.update(incoming)
@@ -407,11 +491,74 @@ def _read_disk_state():
 
 
 class FinanzasHandler(SimpleHTTPRequestHandler):
+    def _is_origin_allowed(self):
+        origin = (self.headers.get("Origin") or "").strip()
+        sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if not origin:
+            if sec_site == "cross-site":
+                return False
+            return True
+        return bool(ALLOWED_ORIGIN_RE.match(origin))
+
+    def _is_pin_authorized(self, existing_data, parsed_url, body_dict=None):
+        env_pin = (os.environ.get("FINANZAS_SYNC_PIN") or "").strip()
+        stored_pin = ""
+        if isinstance(existing_data, dict):
+            si = existing_data.get("sharedIntegrations")
+            if isinstance(si, dict):
+                stored_pin = str(si.get("syncPin") or "").strip()
+        required_pin = env_pin or stored_pin
+        if not required_pin:
+            return True
+
+        header_pin = (self.headers.get("X-Family-Pin") or "").strip()
+        query_params = parse_qs(parsed_url.query or "")
+        query_pin = (query_params.get("pin", [""])[0] or "").strip()
+        body_pin = ""
+        if isinstance(body_dict, dict):
+            body_pin = str(body_dict.get("syncPin") or "").strip()
+            if not body_pin:
+                pl = body_dict.get("payload")
+                if isinstance(pl, dict) and isinstance(pl.get("sharedIntegrations"), dict):
+                    body_pin = str(pl["sharedIntegrations"].get("syncPin") or "").strip()
+
+        provided = header_pin or query_pin or body_pin
+        return provided == required_pin
+
+    def _is_allowed_static_path(self, raw_path):
+        clean_path = unquote(urlparse(raw_path).path or "/")
+        if clean_path in ALLOWED_ROOT_STATIC_FILES:
+            return True
+        if not clean_path.startswith(ALLOWED_STATIC_PREFIXES):
+            return False
+        if not clean_path.endswith(ALLOWED_STATIC_EXTENSIONS):
+            return False
+        rel_path = clean_path.lstrip("/")
+        full_real = os.path.realpath(os.path.join(BASE_DIR, rel_path))
+        base_real = os.path.realpath(BASE_DIR)
+        if not full_real.startswith(base_real + os.sep):
+            return False
+        for forbidden_dir in ("data", ".git", "tests", "google-sheets-sync"):
+            forb_real = os.path.realpath(os.path.join(BASE_DIR, forbidden_dir))
+            if full_real == forb_real or full_real.startswith(forb_real + os.sep):
+                return False
+        return True
+
+    def list_directory(self, path):
+        self._send_json(403, {"status": "error", "message": "Listado de directorios deshabilitado por seguridad"})
+        return None
+
     def end_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and ALLOWED_ORIGIN_RE.match(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        elif not origin:
+            self.send_header("Access-Control-Allow-Origin", "http://localhost:8090")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Family-Pin")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("X-Content-Type-Options", "nosniff")
         super().end_headers()
 
     def _send_json(self, status_code, payload):
@@ -423,10 +570,25 @@ class FinanzasHandler(SimpleHTTPRequestHandler):
         self.wfile.write(body_bytes)
 
     def do_OPTIONS(self):
+        if not self._is_origin_allowed():
+            self._send_json(403, {"status": "error", "message": "Origen no autorizado"})
+            return
         self.send_response(200)
         self.end_headers()
 
+    def do_HEAD(self):
+        parsed = urlparse(self.path)
+        if not self._is_origin_allowed() or not self._is_allowed_static_path(parsed.path):
+            self.send_response(403)
+            self.end_headers()
+            return
+        return super().do_HEAD()
+
     def do_GET(self):
+        if not self._is_origin_allowed():
+            self._send_json(403, {"status": "error", "message": "Origen no autorizado"})
+            return
+
         parsed = urlparse(self.path)
         if parsed.path == "/api/health":
             with STATE_LOCK:
@@ -447,6 +609,12 @@ class FinanzasHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/state":
             with STATE_LOCK:
                 data, err = _read_disk_state()
+            if not self._is_pin_authorized(data, parsed):
+                self._send_json(
+                    403,
+                    {"status": "error", "localIp": get_local_ip(), "message": "PIN familiar inválido o requerido"},
+                )
+                return
             if err:
                 self._send_json(
                     200,
@@ -471,9 +639,17 @@ class FinanzasHandler(SimpleHTTPRequestHandler):
             )
             return
 
+        if not self._is_allowed_static_path(parsed.path):
+            self._send_json(403, {"status": "error", "message": "Acceso denegado a ruta protegida"})
+            return
+
         return super().do_GET()
 
     def do_POST(self):
+        if not self._is_origin_allowed():
+            self._send_json(403, {"status": "error", "message": "Origen no autorizado"})
+            return
+
         parsed = urlparse(self.path)
         if parsed.path == "/api/state":
             try:
@@ -481,6 +657,13 @@ class FinanzasHandler(SimpleHTTPRequestHandler):
                 length = max(0, int(raw_len))
             except (ValueError, TypeError):
                 length = 0
+
+            if length > MAX_BODY_BYTES:
+                self._send_json(
+                    413,
+                    {"status": "error", "message": "El tamaño del payload excede el máximo permitido (10 MB)"},
+                )
+                return
 
             raw_body = (
                 self.rfile.read(length).decode("utf-8", errors="replace")
@@ -521,11 +704,33 @@ class FinanzasHandler(SimpleHTTPRequestHandler):
             try:
                 os.makedirs(DATA_DIR, exist_ok=True)
                 with STATE_LOCK:
-                    existing_payload, _ = _read_disk_state()
+                    existing_payload, read_err = _read_disk_state()
+                    if read_err and os.path.exists(STATE_FILE):
+                        self._send_json(
+                            500,
+                            {
+                                "status": "error",
+                                "message": f"Error leyendo estado en disco, abortando sobrescritura: {read_err}",
+                            },
+                        )
+                        return
+
+                    if not self._is_pin_authorized(existing_payload, parsed, body):
+                        self._send_json(
+                            403,
+                            {"status": "error", "message": "PIN familiar inválido o requerido"},
+                        )
+                        return
+
                     merged_payload = merge_family_states(existing_payload, incoming_payload)
                     tmp_file = f"{STATE_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
                     with open(tmp_file, "w", encoding="utf-8") as f:
                         json.dump(merged_payload, f, ensure_ascii=False, indent=2)
+                    if os.path.exists(STATE_FILE):
+                        try:
+                            shutil.copy2(STATE_FILE, f"{STATE_FILE}.bak")
+                        except Exception:
+                            pass
                     os.replace(tmp_file, STATE_FILE)
 
                 self._send_json(

@@ -56,7 +56,10 @@ function normalizeSearchText(str) {
 export function normalizeLoanContactKey(rawNoteOrDesc) {
   if (!rawNoteOrDesc) return 'general';
   let cleaned = String(rawNoteOrDesc)
-    .replace(/^(pago:|traspaso a:|traspaso de:|tef a:|transferencia a:|transferencia de:)\s*/i, '')
+    .replace(
+      /^(pago:|traspaso a:|traspaso de:|tef a:|tef de:|transferencia a:|transferencia de:|pr[eé]stamo de:|pr[eé]stamo a:|devoluci[oó]n a:|devoluci[oó]n de:|cobro a:|cobro de:)\s*/i,
+      ''
+    )
     .replace(/\(conciliado.*?\)/gi, '')
     .replace(/\(reembolso.*?\)/gi, '')
     .replace(/\(devolucion.*?\)/gi, '')
@@ -94,7 +97,10 @@ export function extractLoanContactDisplayName(rawNoteOrDesc, learnedContacts = {
 
   if (!rawNoteOrDesc) return 'General';
   let cleaned = String(rawNoteOrDesc)
-    .replace(/^(pago:|traspaso a:|traspaso de:|tef a:|transferencia a:|transferencia de:)\s*/i, '')
+    .replace(
+      /^(pago:|traspaso a:|traspaso de:|tef a:|tef de:|transferencia a:|transferencia de:|pr[eé]stamo de:|pr[eé]stamo a:|devoluci[oó]n a:|devoluci[oó]n de:|cobro a:|cobro de:)\s*/i,
+      ''
+    )
     .replace(/\(conciliado.*?\)/gi, '')
     .replace(/\(reembolso.*?\)/gi, '')
     .replace(/\(devolucion.*?\)/gi, '')
@@ -173,7 +179,7 @@ export function resolveCalendarProgress(activeYearMonth, todayISO) {
  * @param {Object} [learnedContacts={}] - Diccionario opcional de contactos aprendidos.
  */
 export function calculateLoansLedger(transactions = [], learnedContacts = {}) {
-  const LOAN_TYPES = new Set(['loan_received', 'loan_repaid', 'loan_given', 'loan_collected']);
+  const LOAN_TYPES = new Set(['loan_received', 'loan_repaid', 'loan_given', 'loan_collected', 'loan_collection']);
   const safeTxs = Array.isArray(transactions) ? transactions : [];
 
   // Ordenar cronológicamente para que el cálculo de saldos sea 100% determinista
@@ -227,18 +233,16 @@ export function calculateLoansLedger(transactions = [], learnedContacts = {}) {
 
     if (tx.type === 'loan_received') {
       entry.totalReceived += amt;
-      entry.owedByUs += amt;
     } else if (tx.type === 'loan_repaid') {
       entry.totalRepaid += amt;
-      entry.owedByUs = Math.max(0, entry.owedByUs - amt);
     } else if (tx.type === 'loan_given') {
       entry.totalGiven += amt;
-      entry.owedToUs += amt;
-    } else if (tx.type === 'loan_collected') {
+    } else if (tx.type === 'loan_collected' || tx.type === 'loan_collection') {
       entry.totalCollected += amt;
-      entry.owedToUs = Math.max(0, entry.owedToUs - amt);
     }
 
+    entry.owedByUs = Math.max(0, entry.totalReceived - entry.totalRepaid);
+    entry.owedToUs = Math.max(0, entry.totalGiven - entry.totalCollected);
     entry.netBalance = entry.owedToUs - entry.owedByUs;
     if (entry.owedByUs > 0 && entry.owedToUs > 0) {
       entry.status = 'mutual';
@@ -338,24 +342,30 @@ export function calculateMonthlyFinancialSummary(state = {}, activeYearMonth, to
   const extraIncomeItems = [];
   let grossExpense = 0;
   let totalReimbursements = 0;
-  let cmrSpent = 0;
+  let cmrGrossSpent = 0;
+  let cmrReimbursed = 0;
   let cmrPaid = 0;
   let transferredToWife = 0;
-  let spentByWife = 0;
+  let wifeGrossSpent = 0;
+  let wifeReimbursed = 0;
   let savingsWithdrawnThisMonth = 0;
   let fixedGrossSpent = 0;
   let fixedReimbursed = 0;
 
   // Acumuladores multi-mes hasta el cierre de `ym` para arrastre inteligente
   let cmrCumulativeSpentUpToMonth = 0;
+  let cmrCumulativeReimbUpToMonth = 0;
   let cmrCumulativePaidUpToMonth = 0;
   let cmrPrevMonthsSpent = 0;
+  let cmrPrevMonthsReimb = 0;
   let cmrPrevMonthsPaid = 0;
 
   let wifeCumulativeTransferredUpToMonth = 0;
   let wifeCumulativeSpentUpToMonth = 0;
+  let wifeCumulativeReimbUpToMonth = 0;
   let wifePrevMonthsTransferred = 0;
   let wifePrevMonthsSpent = 0;
+  let wifePrevMonthsReimb = 0;
 
   for (const tx of allTxs) {
     if (!tx) continue;
@@ -367,9 +377,12 @@ export function calculateMonthlyFinancialSummary(state = {}, activeYearMonth, to
     const isStrictlyBeforeActiveMonth = txYm < ym;
 
     if (isUpToActiveMonth) {
-      if (tx.type === 'expense' && tx.paymentMethod === 'cmr_falabella') {
+      if ((tx.type === 'expense' || tx.type === 'loan_given') && tx.paymentMethod === 'cmr_falabella') {
         cmrCumulativeSpentUpToMonth += amt;
         if (isStrictlyBeforeActiveMonth) cmrPrevMonthsSpent += amt;
+      } else if (tx.type === 'reimbursement' && tx.paymentMethod === 'cmr_falabella') {
+        cmrCumulativeReimbUpToMonth += amt;
+        if (isStrictlyBeforeActiveMonth) cmrPrevMonthsReimb += amt;
       }
       if (tx.type === 'cmr_payment') {
         cmrCumulativePaidUpToMonth += amt;
@@ -379,9 +392,12 @@ export function calculateMonthlyFinancialSummary(state = {}, activeYearMonth, to
         wifeCumulativeTransferredUpToMonth += amt;
         if (isStrictlyBeforeActiveMonth) wifePrevMonthsTransferred += amt;
       }
-      if (tx.type === 'expense' && tx.paymentMethod === 'cuenta_mujer') {
+      if ((tx.type === 'expense' || tx.type === 'loan_given') && tx.paymentMethod === 'cuenta_mujer') {
         wifeCumulativeSpentUpToMonth += amt;
         if (isStrictlyBeforeActiveMonth) wifePrevMonthsSpent += amt;
+      } else if (tx.type === 'reimbursement' && tx.paymentMethod === 'cuenta_mujer') {
+        wifeCumulativeReimbUpToMonth += amt;
+        if (isStrictlyBeforeActiveMonth) wifePrevMonthsReimb += amt;
       }
     }
   }
@@ -398,9 +414,9 @@ export function calculateMonthlyFinancialSummary(state = {}, activeYearMonth, to
 
   for (const tx of txs) {
     const amt = Math.max(0, Math.round(Number(tx.amount || 0)));
-    if (tx.type === 'income') {
+    if (tx.type === 'income' || tx.type === 'base_income') {
       realIncome += amt;
-      if (tx.isExtraIncome || tx.extraIncomeMode) {
+      if (tx.type !== 'base_income' && (tx.isExtraIncome || tx.extraIncomeMode)) {
         extraIncomeTotal += amt;
         const mode = tx.extraIncomeMode || 'savings';
         const hasCustomPct = typeof tx.extraBudgetPct === 'number' && !Number.isNaN(tx.extraBudgetPct);
@@ -425,7 +441,12 @@ export function calculateMonthlyFinancialSummary(state = {}, activeYearMonth, to
         });
       } else {
         baseRealIncome += amt;
-        if (tx.isBaseIncomePart || tx.categoryId === 'sueldo_base') {
+        if (
+          tx.type === 'base_income' ||
+          tx.isBaseIncomePart ||
+          tx.categoryId === 'sueldo_base' ||
+          tx.categoryId === 'ingreso_sueldo'
+        ) {
           hasBaseIncomeParts = true;
         }
         baseIncomeItems.push({ ...tx, amount: amt });
@@ -436,18 +457,31 @@ export function calculateMonthlyFinancialSummary(state = {}, activeYearMonth, to
       grossSpentByCategory[catId] = (grossSpentByCategory[catId] || 0) + amt;
 
       if (tx.paymentMethod === 'cmr_falabella') {
-        cmrSpent += amt;
+        cmrGrossSpent += amt;
       }
       if (tx.paymentMethod === 'cuenta_mujer') {
-        spentByWife += amt;
+        wifeGrossSpent += amt;
       }
       if (tx.fixedTemplateId || catId === 'vivienda_fijos') {
         fixedGrossSpent += amt;
+      }
+    } else if (tx.type === 'loan_given') {
+      if (tx.paymentMethod === 'cmr_falabella') {
+        cmrGrossSpent += amt;
+      }
+      if (tx.paymentMethod === 'cuenta_mujer') {
+        wifeGrossSpent += amt;
       }
     } else if (tx.type === 'reimbursement') {
       totalReimbursements += amt;
       const catId = tx.categoryId || 'imprevistos';
       reimbursedByCategory[catId] = (reimbursedByCategory[catId] || 0) + amt;
+      if (tx.paymentMethod === 'cmr_falabella') {
+        cmrReimbursed += amt;
+      }
+      if (tx.paymentMethod === 'cuenta_mujer') {
+        wifeReimbursed += amt;
+      }
       if (tx.fixedTemplateId || catId === 'vivienda_fijos') {
         fixedReimbursed += amt;
       }
@@ -459,6 +493,9 @@ export function calculateMonthlyFinancialSummary(state = {}, activeYearMonth, to
       cmrPaid += amt;
     }
   }
+
+  const cmrSpent = Math.max(0, cmrGrossSpent - cmrReimbursed);
+  const spentByWife = Math.max(0, wifeGrossSpent - wifeReimbursed);
 
   // Calcular gasto neto por categoría y semáforos ('ok' | 'warn' | 'danger')
   const categorySemaphores = {};
@@ -535,13 +572,17 @@ export function calculateMonthlyFinancialSummary(state = {}, activeYearMonth, to
   const remainingSpendable = spendableAfterSavings - netExpense;
   const budgetUsedPct = spendableAfterSavings > 0 ? Math.round((netExpense / spendableAfterSavings) * 100) : 0;
 
-  // Escudo CMR (del mes y con arrastre acumulado)
-  const cmrCarryoverPrev = Math.max(0, cmrPrevMonthsSpent - cmrPrevMonthsPaid);
-  const cmrNetReserve = Math.max(0, cmrCumulativeSpentUpToMonth - cmrCumulativePaidUpToMonth);
+  // Escudo CMR (del mes y con arrastre acumulado, descontando devoluciones/reversas en CMR)
+  const cmrNetPrevSpent = Math.max(0, cmrPrevMonthsSpent - cmrPrevMonthsReimb);
+  const cmrNetCumSpent = Math.max(0, cmrCumulativeSpentUpToMonth - cmrCumulativeReimbUpToMonth);
+  const cmrCarryoverPrev = Math.max(0, cmrNetPrevSpent - cmrPrevMonthsPaid);
+  const cmrNetReserve = Math.max(0, cmrNetCumSpent - cmrCumulativePaidUpToMonth);
 
-  // Cuenta Mujer (del mes y con arrastre acumulado)
-  const wifeCarryoverPrev = wifePrevMonthsTransferred - wifePrevMonthsSpent;
-  const wifeRemainingBalance = wifeCumulativeTransferredUpToMonth - wifeCumulativeSpentUpToMonth;
+  // Cuenta Mujer (del mes y con arrastre acumulado, descontando reembolsos en Cuenta Mujer)
+  const wifeNetPrevSpent = Math.max(0, wifePrevMonthsSpent - wifePrevMonthsReimb);
+  const wifeNetCumSpent = Math.max(0, wifeCumulativeSpentUpToMonth - wifeCumulativeReimbUpToMonth);
+  const wifeCarryoverPrev = wifePrevMonthsTransferred - wifeNetPrevSpent;
+  const wifeRemainingBalance = wifeCumulativeTransferredUpToMonth - wifeNetCumSpent;
 
   // Gastos Fijos del mes (pagados vs pendientes)
   const fixedTemplates = Array.isArray(state?.fixedTemplates) ? state.fixedTemplates : [];
@@ -835,7 +876,7 @@ export function filterTransactions(transactions = [], filterOptions = {}) {
     if (!tx) return false;
 
     if (yearMonth && yearMonth !== 'all') {
-      if (resolveTxBudgetMonth(tx) !== yearMonth && !String(tx.date || '').startsWith(yearMonth)) return false;
+      if (resolveTxBudgetMonth(tx) !== yearMonth) return false;
     }
 
     if (categoryId && categoryId !== 'all') {
@@ -1641,6 +1682,26 @@ export function calculateMultiMonthComparison(state = {}, activeYearMonth, month
  * @param {Object} state - Estado completo de la aplicación.
  * @param {string} targetYearMonth - Mes destino en formato "YYYY-MM".
  */
+export function getMonthExtraBudgetDeltasMap(state = {}, targetYearMonth = '') {
+  const ym = String(targetYearMonth || '').slice(0, 7);
+  const deltas = {};
+  if (!ym) return deltas;
+  const allTxs = Array.isArray(state?.transactions) ? state.transactions : [];
+  for (const tx of allTxs) {
+    if (!tx || tx.type !== 'income' || !tx.extraBudgetDelta || typeof tx.extraBudgetDelta !== 'object') {
+      continue;
+    }
+    if (resolveTxBudgetMonth(tx) !== ym) continue;
+    for (const [cid, dAmt] of Object.entries(tx.extraBudgetDelta)) {
+      const val = Math.round(Number(dAmt || 0));
+      if (val !== 0) {
+        deltas[cid] = (deltas[cid] || 0) + val;
+      }
+    }
+  }
+  return deltas;
+}
+
 export function clonePreviousMonthBudget(state = {}, targetYearMonth) {
   const effectiveTargetYm = typeof targetYearMonth === 'string' && /^\d{4}-\d{2}$/.test(targetYearMonth)
     ? targetYearMonth
@@ -1669,6 +1730,29 @@ export function clonePreviousMonthBudget(state = {}, targetYearMonth) {
 
   const sourceBudget = latestPrevYm ? state.monthlyBudgets[latestPrevYm] : null;
   const clonedFrom = latestPrevYm || 'DEFAULT_CATEGORIES';
+  const nowISO = new Date().toISOString();
+
+  // Descontar deltas puntuales de ingresos extra del mes origen para no arrastrarlos como base permanente
+  const prevExtraDeltas = latestPrevYm ? getMonthExtraBudgetDeltasMap(state, latestPrevYm) : {};
+  const clonedCategories = {
+    ...defaultCategoriesMap,
+    ...(sourceBudget?.categories || {})
+  };
+  for (const [cid, deltaAmt] of Object.entries(prevExtraDeltas)) {
+    if (clonedCategories[cid] !== undefined) {
+      clonedCategories[cid] = Math.max(0, Math.round(Number(clonedCategories[cid] || 0)) - deltaAmt);
+    }
+  }
+  clonedCategories.suscripciones_anuales = 0;
+
+  const clonedLocks = {};
+  if (sourceBudget?.lockedCategories && typeof sourceBudget.lockedCategories === 'object') {
+    for (const [cid, isLocked] of Object.entries(sourceBudget.lockedCategories)) {
+      if (isLocked && cid !== 'suscripciones_anuales') {
+        clonedLocks[cid] = true;
+      }
+    }
+  }
 
   const budgetConfig = {
     incomeTarget: Math.max(
@@ -1679,19 +1763,19 @@ export function clonePreviousMonthBudget(state = {}, targetYearMonth) {
       0,
       Math.round(Number(sourceBudget?.savingsGoal ?? state?.familyConfig?.monthlySavingsGoal ?? 250000))
     ),
-    categories: {
-      ...defaultCategoriesMap,
-      ...(sourceBudget?.categories || {})
-    },
+    categories: clonedCategories,
+    lockedCategories: clonedLocks,
+    lockedCategoriesUpdatedAt: nowISO,
     clonedFrom,
-    updatedAt: new Date().toISOString()
+    updatedAt: nowISO
   };
 
   state.monthlyBudgets[effectiveTargetYm] = budgetConfig;
+  applyDynamicAnnualSubscriptionsToMonthBudget(state, effectiveTargetYm);
 
   return {
     clonedFrom,
-    budgetConfig
+    budgetConfig: state.monthlyBudgets[effectiveTargetYm]
   };
 }
 
@@ -1897,7 +1981,14 @@ export function applyDynamicAnnualSubscriptionsToMonthBudget(state = {}, targetY
   }
 
   const annualSummary = getAnnualSubscriptionsForMonth(state, ym);
-  monthCfg.categories.suscripciones_anuales = annualSummary.totalDueInMonth;
+  const extraDeltas = getMonthExtraBudgetDeltasMap(state, ym);
+  const baseCurrentAmounts = { ...monthCfg.categories };
+  for (const [cid, dAmt] of Object.entries(extraDeltas)) {
+    if (baseCurrentAmounts[cid] !== undefined) {
+      baseCurrentAmounts[cid] = Math.max(0, Math.round(Number(baseCurrentAmounts[cid] || 0)) - dAmt);
+    }
+  }
+  baseCurrentAmounts.suscripciones_anuales = annualSummary.totalDueInMonth;
 
   const lockedIds = Object.keys(monthCfg.lockedCategories).filter((cid) => Boolean(monthCfg.lockedCategories[cid]));
   if (!lockedIds.includes('suscripciones_anuales')) {
@@ -1908,12 +1999,17 @@ export function applyDynamicAnnualSubscriptionsToMonthBudget(state = {}, targetY
     incomeTarget: monthCfg.incomeTarget || state.familyConfig?.monthlyIncomeTarget || 2350000,
     savingsGoal: monthCfg.savingsGoal || state.familyConfig?.monthlySavingsGoal || 250000,
     categories,
-    currentAmounts: monthCfg.categories,
+    currentAmounts: baseCurrentAmounts,
     mode: 'current',
     lockedCategoryIds: lockedIds
   });
 
-  monthCfg.categories = { ...dist.allocations };
+  const finalAllocations = { ...dist.allocations };
+  for (const [cid, dAmt] of Object.entries(extraDeltas)) {
+    finalAllocations[cid] = Math.max(0, Math.round(Number(finalAllocations[cid] || 0)) + dAmt);
+  }
+
+  monthCfg.categories = finalAllocations;
   monthCfg.updatedAt = new Date().toISOString();
 
   return {

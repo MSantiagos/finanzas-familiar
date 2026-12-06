@@ -1,4 +1,4 @@
-// Categorías diseñadas para una familia en Chile con una hija pequeña (20 meses)
+// Categorías base diseñadas para el presupuesto familiar en Chile
 export const DEFAULT_CATEGORIES = [
   {
     id: 'supermercado',

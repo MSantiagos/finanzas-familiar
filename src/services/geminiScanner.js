@@ -45,6 +45,7 @@ export const RECEIPT_JSON_SCHEMA = {
               'hija',
               'gatos_mascotas',
               'suscripciones',
+              'suscripciones_anuales',
               'salud_farmacia',
               'transporte',
               'delivery_salidas',
@@ -165,11 +166,12 @@ Además, agrupa los productos comprados según estas categorías familiares para
 - "delivery_salidas": comida preparada de restaurante o cafetería.
 Asegúrate de que la suma de "splits" cuadre exactamente con "totalAmount".`;
 
-  const { GoogleGenAI } = await import('https://esm.sh/@google/genai@2.29.1');
+  const { GoogleGenAI } = await import('https://esm.sh/@google/genai@3.2.0');
   const client = new GoogleGenAI({ apiKey: apiKey.trim() });
 
   const interaction = await client.interactions.create({
-    model: 'gemini-3.8-flash',
+    model: 'gemini-4-hydrogen',
+    store: false,
     input: [
       {
         type: 'image',
@@ -193,7 +195,12 @@ Asegúrate de que la suma de "splits" cuadre exactamente con "totalAmount".`;
     throw new Error('El modelo no devolvió texto estructurado.');
   }
 
-  const parsed = JSON.parse(outputText);
+  let parsed;
+  try {
+    parsed = JSON.parse(outputText);
+  } catch (err) {
+    throw new Error('La respuesta de Gemini no tuvo formato JSON válido. Intenta con una foto más nítida.');
+  }
   return reconcileReceiptSplits(parsed);
 }
 
@@ -213,6 +220,7 @@ const STATEMENT_CLASSIFY_SCHEMA = {
               'hija',
               'gatos_mascotas',
               'suscripciones',
+              'suscripciones_anuales',
               'salud_farmacia',
               'transporte',
               'delivery_salidas',
@@ -261,11 +269,12 @@ Categorías permitidas:
 Movimientos a clasificar:
 ${JSON.stringify(targetList)}`;
 
-  const { GoogleGenAI } = await import('https://esm.sh/@google/genai@2.29.1');
+  const { GoogleGenAI } = await import('https://esm.sh/@google/genai@3.2.0');
   const client = new GoogleGenAI({ apiKey: apiKey.trim() });
 
   const interaction = await client.interactions.create({
-    model: 'gemini-3.8-flash',
+    model: 'gemini-4-hydrogen',
+    store: false,
     input: prompt,
     response_format: {
       type: 'text',
@@ -274,7 +283,12 @@ ${JSON.stringify(targetList)}`;
     }
   });
 
-  const parsed = JSON.parse(interaction.output_text || '{"items":[]}');
+  let parsed = { items: [] };
+  try {
+    parsed = JSON.parse(interaction.output_text || '{"items":[]}');
+  } catch (err) {
+    parsed = { items: [] };
+  }
   (parsed.items || []).forEach((item) => {
     if (analyzedRows[item.index] && item.categoryId) {
       analyzedRows[item.index].suggestedCategoryId = item.categoryId;
@@ -762,8 +776,8 @@ export function getLocalSmartFamilyAudit(auditInput = {}) {
 }
 
 /**
- * Genera una auditoría mensual ejecutiva con Gemini 3.8 Flash (`@google/genai` >= 2.29.1)
- * usando `client.interactions.create` y salida estructurada JSON (`FAMILY_AUDIT_SCHEMA`).
+ * Genera una auditoría mensual ejecutiva con Gemini 4 Hydrogen (`@google/genai` >= 3.2.0)
+ * usando `client.interactions.create` con `store: false` y salida estructurada JSON (`FAMILY_AUDIT_SCHEMA`).
  */
 export async function generateMonthlyFamilyAuditWithGemini(auditInput, apiKey) {
   if (!apiKey || !apiKey.trim()) {
@@ -772,7 +786,7 @@ export async function generateMonthlyFamilyAuditWithGemini(auditInput, apiKey) {
 
   const fallbackAudit = getLocalSmartFamilyAudit(auditInput);
 
-  const prompt = `Eres el Asesor Financiero Familiar de Mauricio y Marie en Chile (con una hija pequeña de 20 meses).
+  const prompt = `Eres el Asesor Financiero Familiar de Mauricio y Marie en Chile.
 Analiza con empatía, rigor contable y foco práctico el siguiente resumen financiero del mes (${auditInput?.activeYearMonth || 'actual'}) en pesos chilenos (CLP):
 
 ${JSON.stringify(auditInput, null, 2)}
@@ -783,41 +797,46 @@ Reglas de negocio clave:
 3. "Ahorro Intocable": la meta de ahorro (${fmtCLP(auditInput?.savingsGoal || 250000)}) se separa al inicio del mes.
 4. Entrega un healthScore (0-100), statusBadge ('EXCELENTE' | 'SALUDABLE' | 'ATENCION' | 'CRITICO'), headline directo para Mauricio y Marie, dailySafeSpend en CLP enteros, cmrShieldDiagnosis, wifeAccountDiagnosis, categoryAlerts y exactamente 3 acciones concretas en top3Actions para esta semana.`;
 
-  const { GoogleGenAI } = await import('https://esm.sh/@google/genai@2.29.1');
-  const client = new GoogleGenAI({ apiKey: apiKey.trim() });
+  try {
+    const { GoogleGenAI } = await import('https://esm.sh/@google/genai@3.2.0');
+    const client = new GoogleGenAI({ apiKey: apiKey.trim() });
 
-  const interaction = await client.interactions.create({
-    model: 'gemini-3.8-flash',
-    input: prompt,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: FAMILY_AUDIT_SCHEMA
+    const interaction = await client.interactions.create({
+      model: 'gemini-4-hydrogen',
+      store: false,
+      input: prompt,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: FAMILY_AUDIT_SCHEMA
+      }
+    });
+
+    const outputText = interaction.output_text;
+    if (!outputText) {
+      return fallbackAudit;
     }
-  });
 
-  const outputText = interaction.output_text;
-  if (!outputText) {
-    throw new Error('El modelo no devolvió el diagnóstico estructurado.');
+    const parsed = JSON.parse(outputText);
+    return {
+      healthScore: Math.max(0, Math.min(100, Math.round(Number(parsed.healthScore ?? fallbackAudit.healthScore)))),
+      statusBadge: ['EXCELENTE', 'SALUDABLE', 'ATENCION', 'CRITICO'].includes(parsed.statusBadge)
+        ? parsed.statusBadge
+        : fallbackAudit.statusBadge,
+      headline: String(parsed.headline || fallbackAudit.headline),
+      dailySafeSpend: Math.max(0, Math.round(Number(parsed.dailySafeSpend ?? fallbackAudit.dailySafeSpend))),
+      cmrShieldDiagnosis: String(parsed.cmrShieldDiagnosis || fallbackAudit.cmrShieldDiagnosis),
+      wifeAccountDiagnosis: String(parsed.wifeAccountDiagnosis || fallbackAudit.wifeAccountDiagnosis),
+      categoryAlerts:
+        Array.isArray(parsed.categoryAlerts) && parsed.categoryAlerts.length > 0
+          ? parsed.categoryAlerts
+          : fallbackAudit.categoryAlerts,
+      top3Actions:
+        Array.isArray(parsed.top3Actions) && parsed.top3Actions.length === 3
+          ? parsed.top3Actions.map(String)
+          : fallbackAudit.top3Actions
+    };
+  } catch (err) {
+    return fallbackAudit;
   }
-
-  const parsed = JSON.parse(outputText);
-  return {
-    healthScore: Math.max(0, Math.min(100, Math.round(Number(parsed.healthScore ?? fallbackAudit.healthScore)))),
-    statusBadge: ['EXCELENTE', 'SALUDABLE', 'ATENCION', 'CRITICO'].includes(parsed.statusBadge)
-      ? parsed.statusBadge
-      : fallbackAudit.statusBadge,
-    headline: String(parsed.headline || fallbackAudit.headline),
-    dailySafeSpend: Math.max(0, Math.round(Number(parsed.dailySafeSpend ?? fallbackAudit.dailySafeSpend))),
-    cmrShieldDiagnosis: String(parsed.cmrShieldDiagnosis || fallbackAudit.cmrShieldDiagnosis),
-    wifeAccountDiagnosis: String(parsed.wifeAccountDiagnosis || fallbackAudit.wifeAccountDiagnosis),
-    categoryAlerts:
-      Array.isArray(parsed.categoryAlerts) && parsed.categoryAlerts.length > 0
-        ? parsed.categoryAlerts
-        : fallbackAudit.categoryAlerts,
-    top3Actions:
-      Array.isArray(parsed.top3Actions) && parsed.top3Actions.length === 3
-        ? parsed.top3Actions.map(String)
-        : fallbackAudit.top3Actions
-  };
 }
