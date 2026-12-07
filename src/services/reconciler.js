@@ -1385,28 +1385,84 @@ export function matchFixedTemplateFromStatementRow(row, fixedTemplates = []) {
     return null;
   }
   const lower = stripAccents(String(`${row.rawDescription || ''} ${row.description || ''}`).toLowerCase());
+  const rowAmt = Math.abs(Number(row.amount || 0));
 
   const templateRuleKeywords = {
-    fix_arriendo: ['arriendo', 'dividendo', 'hipotecario', 'inmobiliaria', 'corredora'],
+    fix_arriendo: ['arriendo', 'dividendo', 'hipotecario', 'inmobiliaria', 'corredora', 'otrospagos', 'somma'],
     fix_gGCC: ['gasto comun', 'gastos comunes', 'ggcc', 'comunidad feliz', 'comunidadfeliz', 'edifito', 'kastor', 'condominio', 'administracion edificio'],
-    fix_luz: ['enel', 'cge', 'chilquinta', 'saesa', 'frontel', 'codiner', 'cuenta luz', 'electricidad'],
+    fix_luz: ['enel', 'cge', 'chilquinta', 'saesa', 'frontel', 'codiner', 'cuenta luz', 'electricidad', 'recaudacion y pagos de servicios'],
     fix_agua: ['aguas andinas', 'aguas cordillera', 'aguas manantiales', 'esval', 'essbio', 'essal', 'nuevosur', 'aguas del valle', 'sacyr agua', 'cuenta agua'],
     fix_gas: ['metrogas', 'lipigas', 'abastible', 'gasco', 'gas sur', 'intergas', 'cuenta gas'],
-    fix_internet: ['movistar', 'entel', 'wom', 'vtr', 'claro', 'gtd', 'telsur', 'mundo pacifico', 'mundo telecom', 'starlink', 'internet hogar', 'fibra optica'],
-    fix_pac_augustar: ['augustar seguros', 'augusta seguros'],
+    fix_internet: ['movistar', 'entel oneclick', 'entel hogar', 'entel', 'vtr', 'claro', 'gtd', 'telsur', 'mundo pacifico', 'mundo telecom', 'starlink', 'internet hogar', 'fibra optica'],
+    fix_celular_entel: ['entel pcs', 'recaudacion y pagos de servicios'],
+    fix_pac_augustar: ['augustar seguros', 'augusta seguros', 'ohio national'],
     fix_pac_metlife_1: ['metlife chile seguros', 'pac metlife'],
     fix_pac_metlife_2: ['metlife chile seguros', 'pac metlife'],
-    fix_khipu_servicios: ['khipu clbs']
+    fix_pac_oncologico_1: ['cargo seguro salud oncologico', 'seguro salud oncologico', 'chubb'],
+    fix_pac_oncologico_2: ['cargo seguro salud oncologico', 'seguro salud oncologico', 'chubb'],
+    fix_pat_cmr_seg_vida: ['pago automatico 06-12 seg vida', 'seg vida 7'],
+    fix_pac_seg_accidentes: ['cargo seguro accidentes personales'],
+    fix_pac_seg_proteccion: ['cargo seguro proteccion bancaria'],
+    fix_mantencion_bch: ['comision admin. mensual plan cuent'],
+    fix_mantencion_cmr: ['servicio administracion'],
+    fix_khipu_servicios: ['khipu clbs', 'wom spa'],
+    fix_tag_autopistas: ['tag total credito', 'unired', 'costanera norte', 'rutapass', 'autopase', 'vespucio norte'],
+    fix_sub_netflix: ['netflix'],
+    fix_sub_megago: ['flow *megamedia', 'flow*megamedia', 'megamedia'],
+    fix_sub_melimas: ['melimas', 'mp *melimas'],
+    fix_sub_fundacion_rosas: ['fund las rosas', 'virtual*fund', 'fundacion las rosas', 'andes tecnologia'],
+    fix_sub_paramount: ['paramount', 'viacomcbs', 'google play'],
+    fix_sub_gemini_ultra: ['apple.com/bill', 'itunes.com/bill', 'google one'],
+    fix_sub_icloud: ['apple.com/bill', 'itunes.com/bill'],
+    fix_sub_imou: ['apple.com/bill', 'itunes.com/bill', 'imou'],
+    fix_sub_ytmusic: ['apple.com/bill', 'itunes.com/bill', 'youtube'],
+    fix_sub_apple_music: ['apple.com/bill', 'itunes.com/bill'],
+    fix_sub_sosafe: ['apple.com/bill', 'itunes.com/bill', 'sosafe']
   };
+
+  const amountSensitiveIds = new Set([
+    'fix_pac_metlife_1',
+    'fix_pac_metlife_2',
+    'fix_pac_oncologico_1',
+    'fix_pac_oncologico_2',
+    'fix_celular_entel',
+    'fix_sub_paramount',
+    'fix_sub_gemini_ultra',
+    'fix_sub_icloud',
+    'fix_sub_imou',
+    'fix_sub_ytmusic',
+    'fix_sub_apple_music',
+    'fix_sub_sosafe'
+  ]);
+
+  let bestCandidate = null;
+  let bestDiff = Infinity;
 
   for (const tpl of fixedTemplates) {
     if (!tpl || !tpl.id) continue;
     const ruleKws = templateRuleKeywords[tpl.id] || [];
-    if (ruleKws.some((kw) => matchKeywordInText(lower, kw))) {
-      // Si hay dos PACs de la misma aseguradora (ej. MetLife $42.279 y MetLife $9.598), distinguir por cercanía de monto
-      if (tpl.id === 'fix_pac_metlife_1' || tpl.id === 'fix_pac_metlife_2') {
-        const est = Number(tpl.estimatedAmount || 0);
-        if (est > 0 && Math.abs(Number(row.amount || 0) - est) > Math.max(8000, est * 0.35)) {
+    const matchedKw = ruleKws.find((kw) => matchKeywordInText(lower, kw));
+    if (matchedKw) {
+      const est = Number(tpl.estimatedAmount || 0);
+      const isGenericSharedGateway =
+        matchedKw === 'recaudacion y pagos de servicios' ||
+        matchedKw === 'apple.com/bill' ||
+        matchedKw === 'itunes.com/bill' ||
+        matchedKw === 'google play' ||
+        matchedKw === 'entel';
+
+      if (amountSensitiveIds.has(tpl.id) || isGenericSharedGateway) {
+        if (est > 0 && rowAmt > 0) {
+          const maxTol =
+            matchedKw === 'apple.com/bill' || matchedKw === 'itunes.com/bill'
+              ? Math.max(1200, est * 0.08)
+              : Math.max(6000, est * 0.28);
+          const diff = Math.abs(rowAmt - est);
+          if (diff > maxTol) continue;
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            bestCandidate = tpl;
+          }
           continue;
         }
       }
@@ -1420,7 +1476,7 @@ export function matchFixedTemplateFromStatementRow(row, fixedTemplates = []) {
     }
   }
 
-  return null;
+  return bestCandidate;
 }
 
 export function reconcileStatementRows(

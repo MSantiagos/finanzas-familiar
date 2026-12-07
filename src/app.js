@@ -1,7 +1,7 @@
 import {
   PAYMENT_METHODS,
   SAMPLE_BANK_STATEMENT_TEXT
-} from './data/defaults.js?v=24';
+} from './data/defaults.js?v=25';
 import {
   loadState,
   saveState,
@@ -18,7 +18,7 @@ import {
   setupAutoOnlineSync,
   exportStateToJsonString,
   importStateFromJsonString
-} from './services/storage.js?v=24';
+} from './services/storage.js?v=25';
 import {
   parseBankStatementText,
   reconcileStatementRows,
@@ -28,19 +28,19 @@ import {
   formatLiveCLPInput,
   normalizeContactKey,
   extractContactDisplayName
-} from './services/reconciler.js?v=24';
+} from './services/reconciler.js?v=25';
 import {
   scanReceiptWithGemini,
   classifyStatementRowsWithGemini,
   getDemoScannedReceipt,
   generateMonthlyFamilyAuditWithGemini
-} from './services/geminiScanner.js?v=24';
-import { exportStateToExcel } from './services/excelExport.js?v=24';
+} from './services/geminiScanner.js?v=25';
+import { exportStateToExcel } from './services/excelExport.js?v=25';
 import {
   parseQuickNaturalExpense,
   buildInstallmentTransactions,
   getQuickPresetsForAuthor
-} from './services/smartInput.js?v=24';
+} from './services/smartInput.js?v=25';
 import {
   resolveTxBudgetMonth,
   calculateMonthlyFinancialSummary,
@@ -58,7 +58,7 @@ import {
   getAnnualSubscriptionsForMonth,
   applyDynamicAnnualSubscriptionsToMonthBudget,
   buildCoupleWhatsAppMessages
-} from './domain/financialEngine.js?v=24';
+} from './domain/financialEngine.js?v=25';
 
 // Estado global en memoria de la aplicación
 let appState = loadState();
