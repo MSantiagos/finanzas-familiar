@@ -15,8 +15,8 @@
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/icons/icon-32.png" />
   <link rel="icon" type="image/svg+xml" href="./assets/icons/icon.svg" />
   <link rel="apple-touch-icon" sizes="180x180" href="./assets/icons/apple-touch-icon-180.png" />
-  <link rel="manifest" href="./manifest.json?v=25" />
-  <link rel="stylesheet" href="./styles.css?v=25" />
+  <link rel="manifest" href="./manifest.json?v=26" />
+  <link rel="stylesheet" href="./styles.css?v=26" />
   <!-- Librería SheetJS local (xlsx-0.20.3) para exportar e importar Excel (.xlsx) 100% offline -->
   <script src="./vendor/xlsx-0.20.3.full.min.js" defer></script>
 </head>
@@ -24,7 +24,7 @@
   <div id="app-root"></div>
   <div id="toast-container"></div>
 
-  <script type="module" src="./src/app.js?v=25"></script>
+  <script type="module" src="./src/app.js?v=26"></script>
   <script>
     if ('serviceWorker' in navigator) {
       let swReloading = false;
@@ -37,7 +37,7 @@
               swReloading = true;
               window.location.reload();
             });
-            const reg = await navigator.serviceWorker.register('./sw.js?v=25', { scope: './' });
+            const reg = await navigator.serviceWorker.register('./sw.js?v=26', { scope: './' });
             reg.update().catch(() => {});
           }
         } catch (e) {}

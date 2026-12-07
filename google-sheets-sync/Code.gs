@@ -10,7 +10,10 @@
  * 6. En "Ejecutar como": elige "Yo".
  * 7. En "Quién tiene acceso": elige "Cualquier persona" (esto permite que el iPhone tuyo en Santiago y el de Marie en Algarrobo sincronicen sin bloqueo de sesión).
  * 8. Haz clic en "Implementar", autoriza los permisos y COPIA la "URL de la aplicación web".
- * 9. Pega esa URL en la pestaña "☁️ iPhone & IA" de tu App Finanzas Familiar y envíale el Link Mágico por WhatsApp a Marie. ¡Listo!
+ * 9. Pega esa URL en la pestaña "☁️ App & IA" de tu App Finanzas Familiar y envíale el Link Mágico por WhatsApp a Marie.
+ * 10. (OPCIONAL — AUTOMATIZACIÓN GMAIL 0 TOKENS): En el selector de funciones arriba junto a "▷ Ejecutar",
+ *     elige "instalarAutomatizacionDiariaGmail" y presiona "▷ Ejecutar" UNA sola vez para que lea tus correos
+ *     bancarios automáticamente cada 1 hora sin gastar tokens y con tu Mac apagado.
  */
 
 var DEFAULT_FIXED_ORDER_ = [
@@ -163,14 +166,10 @@ function doGet(e) {
 function doPost(e) {
   var lock = LockService.getScriptLock();
   try {
-    lock.waitLock(10000);
+    lock.waitLock(15000);
     var rawContents = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
     var body = JSON.parse(rawContents);
-    var incoming = body && body.payload ? body.payload : body;
-
-    if (!incoming || typeof incoming !== 'object') {
-      return jsonResponse_({ status: 'error', message: 'Sin payload' });
-    }
+    var action = String((body && body.action) || (e && e.parameter && e.parameter.action) || 'SYNC_UP').trim().toUpperCase();
 
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var dbSheet = getOrCreateDbSheet_(ss);
@@ -182,6 +181,7 @@ function doPost(e) {
       existing = null;
     }
 
+    var incoming = body && body.payload ? body.payload : body;
     var providedPin =
       (body && body.syncPin) ||
       (incoming && incoming.sharedIntegrations && incoming.sharedIntegrations.syncPin) ||
@@ -194,8 +194,53 @@ function doPost(e) {
       });
     }
 
-    var merged = mergeFamilyStates_(existing, incoming);
     var nowStr = new Date().toISOString();
+
+    // 1. Endpoint instantáneo para Atajo de iPhone (Apple Pay / Wallet — 0 tokens)
+    if (action === 'APPLE_PAY') {
+      var apRes = processApplePayPayload_(existing, body, nowStr);
+      if (apRes.status === 'error') {
+        return jsonResponse_(apRes);
+      }
+      if (apRes.changed) {
+        apRes.state.lastUpdated = nowStr;
+        writeDbStateToSheet_(dbSheet, apRes.state, nowStr);
+        updateReadableSheets_(ss, apRes.state);
+      }
+      return jsonResponse_({
+        status: 'ok',
+        added: apRes.added,
+        matchedExisting: apRes.matchedExisting,
+        transaction: apRes.transaction,
+        syncedAt: nowStr
+      });
+    }
+
+    // 2. Endpoint para disparar lectura manual de correos bancarios Gmail desde la App (0 tokens)
+    if (action === 'SYNC_GMAIL') {
+      var daysBack = Math.max(1, Math.min(30, Number((body && body.daysBack) || 7)));
+      var gmRes = scanGmailIntoState_(existing, daysBack, nowStr);
+      if (gmRes.changed) {
+        gmRes.state.lastUpdated = nowStr;
+        writeDbStateToSheet_(dbSheet, gmRes.state, nowStr);
+        updateReadableSheets_(ss, gmRes.state);
+      }
+      return jsonResponse_({
+        status: 'ok',
+        importedCount: gmRes.importedCount,
+        reconciledCount: gmRes.reconciledCount,
+        scannedMessages: gmRes.scannedMessages,
+        syncedAt: nowStr,
+        payload: gmRes.state
+      });
+    }
+
+    // 3. Flujo estándar SYNC_UP (CRDT-Lite completo)
+    if (!incoming || typeof incoming !== 'object') {
+      return jsonResponse_({ status: 'error', message: 'Sin payload' });
+    }
+
+    var merged = mergeFamilyStates_(existing, incoming);
     merged.lastUpdated = nowStr;
 
     writeDbStateToSheet_(dbSheet, merged, nowStr);
@@ -1096,4 +1141,1014 @@ function updateReadableSheets_(ss, state) {
 function jsonResponse_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
+}
+
+// ============================================================================
+// AUTOMATIZACIÓN 0 TOKENS: LECTOR DE CORREOS BANCARIOS GMAIL + ATAJO APPLE PAY
+// ============================================================================
+
+var PROCESSED_GMAIL_PROP_KEY_ = 'PROCESSED_GMAIL_MSG_IDS_V1';
+
+var SPANISH_MONTHS_MAP_ = {
+  ene: '01', enero: '01',
+  feb: '02', febrero: '02',
+  mar: '03', marzo: '03',
+  abr: '04', abril: '04',
+  may: '05', mayo: '05',
+  jun: '06', junio: '06',
+  jul: '07', julio: '07',
+  ago: '08', agosto: '08',
+  sep: '09', sept: '09', septiembre: '09', setiembre: '09',
+  oct: '10', octubre: '10',
+  nov: '11', noviembre: '11',
+  dic: '12', diciembre: '12'
+};
+
+var AUTO_MERCHANT_RULES_ = [
+  { cat: 'supermercado', kws: ['lider', 'jumbo', 'santa isabel', 'unimarc', 'tottus', 'acomer', 'alvi', 'mayorista 10', 'erbi', 'ok market', 'oxxo', 'spid', 'supermercado', 'minimarket', 'mirasol', 'sba el quisco', 'comercialmarb', 'vuelta', 'feria', 'carniceria', 'panaderia', 'verduleria', 'amawa', 'tutito'] },
+  { cat: 'hija', kws: ['panales', 'pampers', 'huggies', 'babysec', 'opalina', 'colloky', 'limonada', 'pillin', 'ficcus', 'infanti', 'maternal', 'pediatra', 'jardin infantil', 'sala cuna'] },
+  { cat: 'gatos_mascotas', kws: ['inmevet', 'superzoo', 'laika', 'braloy', 'pet happy', 'dr pet', 'mascota', 'veterinaria', 'royal canin', 'churu'] },
+  { cat: 'salud_farmacia', kws: ['cruz verde', 'salcobrand', 'ahumada', 'dr simi', 'farmacia', 'eco farmacias', 'indisa', 'alemana', 'las condes', 'uc christus', 'davila', 'bupa', 'integramedica', 'redsalud', 'vidaintegra', 'imed', 'bono', 'consulta medica', 'laboratorio'] },
+  { cat: 'delivery_salidas', kws: ['uber eats', 'rappi', 'pedidosya', 'pedidos ya', 'justo', 'fudo', 'under matta', 'costabrava', 'restaurante', 'starbucks', 'juan valdez', 'castano', 'subway', 'mcdonald', 'burger king', 'kfc', 'papa john', 'domino', 'melt', 'sushi', 'heladeria', 'cafe', 'rosetta', 'ruki'] },
+  { cat: 'transporte', kws: ['uber trip', 'uber rides', 'cabify', 'didi', 'copec', 'shell', 'aramco', 'petrobras', 'enex', 'pronto', 'red movilidad', 'metro', 'carga bip', 'costanera norte', 'rutapass', 'autopase', 'vespucio', 'autopista', 'tag total', 'estacionamiento', 'saba', 'wesmartpark'] },
+  { cat: 'hogar_varios', kws: ['sodimac', 'homecenter', 'easy', 'construmart', 'imperial', 'casaideas', 'casa ideas', 'ikea', 'homy', 'ferreteria', 'lavaseco'] },
+  { cat: 'suscripciones', kws: ['netflix', 'spotify', 'icloud', 'apple.com/bill', 'itunes.com/bill', 'youtube', 'paramount', 'viacomcbs', 'disney', 'hbo', 'max.com', 'prime video', 'megamedia', 'mega go', 'melimas', 'sosafe', 'imou', 'chatgpt', 'openai', 'claude', 'anthropic', 'google one', 'google play', 'fund las rosas', 'fundacion las rosas'] },
+  { cat: 'gustos_personales', kws: ['falabella', 'paris', 'ripley', 'hites', 'zara', 'h&m', 'uniqlo', 'nike', 'adidas', 'decathlon', 'mercado libre', 'mercadolibre', 'mercadopago', 'aliex', 'shein', 'temu', 'buscalibre', 'maconline', 'pcfactory', 'spdigital', 'cinehoyts', 'cinepolis', 'cinemark', 'ticketmaster', 'puntoticket'] },
+  { cat: 'vivienda_fijos', kws: ['otrospagos', 'somma', 'enel', 'aguas andinas', 'metrogas', 'lipigas', 'abastible', 'gasco', 'entel', 'wom', 'movistar', 'vtr', 'augustar', 'ohio national', 'metlife', 'chubb', 'seguro'] }
+];
+
+function stripAccentsGas_(str) {
+  var s = String(str || '');
+  if (typeof s.normalize === 'function') {
+    return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  }
+  return s
+    .replace(/[áàäâ]/gi, 'a')
+    .replace(/[éèëê]/gi, 'e')
+    .replace(/[íìïî]/gi, 'i')
+    .replace(/[óòöô]/gi, 'o')
+    .replace(/[úùüû]/gi, 'u')
+    .replace(/ñ/gi, 'n');
+}
+
+function stripHtmlToTextGas_(raw) {
+  var s = String(raw || '');
+  s = s.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, ' ');
+  s = s.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, ' ');
+  s = s.replace(/&zwj;|&lrm;|&rlm;|\u200d|\u200e|\u200f|\u00ad/gi, '');
+  s = s.replace(/<br\s*\/?>/gi, '\n');
+  s = s.replace(/<\/(p|div|tr|li|h[1-6]|table)>/gi, '\n');
+  s = s.replace(/<[^>]+>/g, ' ');
+  var entities = {
+    '&nbsp;': ' ', '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&apos;': "'",
+    '&aacute;': 'á', '&eacute;': 'é', '&iacute;': 'í', '&oacute;': 'ó', '&uacute;': 'ú',
+    '&Aacute;': 'Á', '&Eacute;': 'É', '&Iacute;': 'Í', '&Oacute;': 'Ó', '&Uacute;': 'Ú',
+    '&ntilde;': 'ñ', '&Ntilde;': 'Ñ', '&ordm;': 'º', '&deg;': '°'
+  };
+  s = s.replace(/&[a-zA-Z0-9#]+;/g, function (ent) {
+    if (entities[ent]) return entities[ent];
+    var numMatch = ent.match(/^&#(\d+);$/);
+    if (numMatch) return String.fromCharCode(parseInt(numMatch[1], 10));
+    return ' ';
+  });
+  return s.replace(/[ \t\f\v]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
+}
+
+function parseClpAmountGas_(raw) {
+  if (typeof raw === 'number' && isFinite(raw)) {
+    return Math.round(Math.abs(raw));
+  }
+  var s = String(raw || '').trim();
+  if (!s) return 0;
+  // Quitar prefijos de moneda y espacios
+  s = s.replace(/[^\d.,\-]/g, '');
+  if (!s) return 0;
+  // Si termina en ,00 o .00 con decimales centavos (ej. Apple Pay iOS "15.990,00" o "15990.00")
+  if (/,\d{1,2}$/.test(s) && s.indexOf('.') !== -1) {
+    s = s.replace(/\./g, '').replace(/,\d{1,2}$/, '');
+  } else if (/\.\d{2}$/.test(s) && s.indexOf(',') !== -1) {
+    s = s.replace(/,/g, '').replace(/\.\d{2}$/, '');
+  } else if (/^\d+,\d{1,2}$/.test(s)) {
+    s = s.split(',')[0];
+  } else if (/^\d+\.\d{2}$/.test(s)) {
+    // 15990.00 (dos decimales) vs 15.990 (tres dígitos = miles en CLP)
+    s = s.split('.')[0];
+  } else {
+    s = s.replace(/[.,]/g, '');
+  }
+  var n = parseInt(s.replace(/[^\d]/g, ''), 10);
+  return isFinite(n) && n > 0 ? n : 0;
+}
+
+function parseDateToIsoGas_(rawDate, fallbackIso) {
+  var fb = String(fallbackIso || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fb)) {
+    fb = new Date().toISOString().slice(0, 10);
+  }
+  var s = stripAccentsGas_(String(rawDate || '').trim().toLowerCase());
+  if (!s) return fb;
+
+  var isoMatch = s.match(/\b(20\d{2})-(\d{2})-(\d{2})\b/);
+  if (isoMatch) return isoMatch[1] + '-' + isoMatch[2] + '-' + isoMatch[3];
+
+  var dmyMatch = s.match(/\b(\d{1,2})[\/\-](\d{1,2})[\/\-](20\d{2}|\d{2})\b/);
+  if (dmyMatch) {
+    var dd = ('0' + parseInt(dmyMatch[1], 10)).slice(-2);
+    var mm = ('0' + parseInt(dmyMatch[2], 10)).slice(-2);
+    var yy = dmyMatch[3].length === 2 ? '20' + dmyMatch[3] : dmyMatch[3];
+    if (parseInt(mm, 10) >= 1 && parseInt(mm, 10) <= 12 && parseInt(dd, 10) >= 1 && parseInt(dd, 10) <= 31) {
+      return yy + '-' + mm + '-' + dd;
+    }
+  }
+
+  var spanMatch = s.match(/\b(\d{1,2})\s+(?:de\s+)?([a-z]{3,10})\.?(?:\s+de|\s+del)?\s+(20\d{2})\b/);
+  if (spanMatch) {
+    var mCode = SPANISH_MONTHS_MAP_[spanMatch[2]];
+    if (mCode) {
+      var d2 = ('0' + parseInt(spanMatch[1], 10)).slice(-2);
+      return spanMatch[3] + '-' + mCode + '-' + d2;
+    }
+  }
+  return fb;
+}
+
+function daysBetweenIsoGas_(isoA, isoB) {
+  var msA = Date.parse(String(isoA || '').slice(0, 10) + 'T00:00:00Z');
+  var msB = Date.parse(String(isoB || '').slice(0, 10) + 'T00:00:00Z');
+  if (isNaN(msA) || isNaN(msB)) return 999;
+  return Math.round(Math.abs(msA - msB) / 86400000);
+}
+
+function ensureBaseStateGas_(existing, nowStr) {
+  if (existing && typeof existing === 'object') {
+    if (!Array.isArray(existing.transactions)) existing.transactions = [];
+    if (!existing.deletedTransactionIds) existing.deletedTransactionIds = {};
+    if (!Array.isArray(existing.fixedTemplates)) existing.fixedTemplates = [];
+    if (!existing.learnedContacts) existing.learnedContacts = {};
+    return existing;
+  }
+  return {
+    version: 3,
+    familyConfig: {
+      husbandName: 'Mauricio',
+      wifeName: 'Marie',
+      childName: 'Nuestra Hija',
+      monthlyIncomeTarget: 2950807,
+      monthlySavingsGoal: 250000,
+      updatedAt: nowStr
+    },
+    categories: DEFAULT_CATEGORIES_CATALOG_,
+    monthlyBudgets: {},
+    fixedTemplates: [],
+    deletedFixedTemplateIds: {},
+    transactions: [],
+    deletedTransactionIds: {},
+    patrimonyItems: [],
+    deletedPatrimonyIds: {},
+    learnedContacts: {},
+    sharedIntegrations: {},
+    demoCleared: true,
+    lastUpdated: nowStr
+  };
+}
+
+function matchFixedTemplateInGas_(rawDesc, amount, fixedTemplates) {
+  if (!Array.isArray(fixedTemplates) || fixedTemplates.length === 0) return null;
+  var lower = stripAccentsGas_(String(rawDesc || '').toLowerCase());
+  var amt = Math.abs(Number(amount || 0));
+
+  var kwMap = {
+    fix_arriendo: ['otrospagos', 'somma', 'arriendo', 'dividendo', 'inmobiliaria'],
+    fix_gGCC: ['gasto comun', 'gastos comunes', 'comunidadfeliz', 'edifito', 'kastor'],
+    fix_luz: ['enel', 'chilquinta', 'cge', 'cuenta luz', 'recaudacion y pagos de servicios'],
+    fix_agua: ['aguas andinas', 'esval', 'cuenta agua'],
+    fix_gas: ['metrogas', 'lipigas', 'abastible', 'gasco'],
+    fix_internet: ['entel oneclick', 'entel hogar', 'internet hogar', 'movistar hogar', 'vtr', 'entel'],
+    fix_khipu_servicios: ['khipu clbs', 'wom spa', 'plan wom'],
+    fix_pac_augustar: ['augustar', 'ohio national'],
+    fix_pac_metlife_1: ['metlife'],
+    fix_pac_metlife_2: ['metlife'],
+    fix_pac_oncologico_1: ['salud oncologico', 'oncologico', 'chubb'],
+    fix_pac_oncologico_2: ['salud oncologico', 'oncologico', 'chubb'],
+    fix_pat_cmr_seg_vida: ['seg vida 7', 'pago automatico 06-12 seg vida'],
+    fix_pac_seg_accidentes: ['accidentes personales'],
+    fix_pac_seg_proteccion: ['proteccion bancaria'],
+    fix_mantencion_cmr: ['servicio administracion'],
+    fix_mantencion_bch: ['comision admin. mensual plan cuent'],
+    fix_tag_autopistas: ['tag total', 'unired', 'costanera norte', 'rutapass', 'autopase', 'vespucio norte'],
+    fix_sub_netflix: ['netflix'],
+    fix_sub_megago: ['megamedia', 'mega go'],
+    fix_sub_melimas: ['melimas'],
+    fix_sub_fundacion_rosas: ['fund las rosas', 'fundacion las rosas', 'flr santiago', 'andes tecnologia'],
+    fix_sub_paramount: ['paramount', 'viacomcbs', 'google play'],
+    fix_sub_gemini_ultra: ['20 tb', 'google ai ultra', 'apple.com/bill'],
+    fix_sub_icloud: ['icloud', 'apple.com/bill'],
+    fix_sub_imou: ['imou', 'apple.com/bill'],
+    fix_sub_ytmusic: ['youtube music', 'youtube premium'],
+    fix_sub_apple_music: ['apple music', 'apple.com/bill'],
+    fix_sub_sosafe: ['sosafe', 'apple.com/bill']
+  };
+
+  var amountSensitive = {
+    fix_pac_metlife_1: true,
+    fix_pac_metlife_2: true,
+    fix_pac_oncologico_1: true,
+    fix_pac_oncologico_2: true,
+    fix_sub_gemini_ultra: true,
+    fix_sub_icloud: true,
+    fix_sub_imou: true,
+    fix_sub_apple_music: true,
+    fix_sub_sosafe: true
+  };
+
+  var bestTpl = null;
+  var bestDiff = 999999999;
+
+  for (var i = 0; i < fixedTemplates.length; i++) {
+    var tpl = fixedTemplates[i];
+    if (!tpl || !tpl.id) continue;
+    var kws = kwMap[tpl.id] || [];
+    var matchedKw = '';
+    for (var j = 0; j < kws.length; j++) {
+      if (lower.indexOf(kws[j]) !== -1) {
+        matchedKw = kws[j];
+        break;
+      }
+    }
+    if (!matchedKw) continue;
+
+    var est = Math.abs(Number(tpl.estimatedAmount || 0));
+    var genericGateway =
+      matchedKw === 'apple.com/bill' ||
+      matchedKw === 'recaudacion y pagos de servicios' ||
+      matchedKw === 'google play' ||
+      matchedKw === 'entel';
+
+    if (amountSensitive[tpl.id] || genericGateway) {
+      if (est > 0 && amt > 0) {
+        var tol = matchedKw === 'apple.com/bill' ? Math.max(1200, est * 0.08) : Math.max(6000, est * 0.28);
+        var diff = Math.abs(amt - est);
+        if (diff > tol) continue;
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestTpl = tpl;
+        }
+        continue;
+      }
+    }
+    return tpl;
+  }
+  return bestTpl;
+}
+
+function lookupLearnedContactGas_(rawText, state) {
+  var lower = stripAccentsGas_(String(rawText || '').toLowerCase()).trim();
+  if (!lower) return null;
+  var learned = (state && state.learnedContacts) || {};
+  var learnedKeys = Object.keys(learned);
+  for (var i = 0; i < learnedKeys.length; i++) {
+    var k = stripAccentsGas_(learnedKeys[i].toLowerCase()).trim();
+    if (k.length >= 3 && lower.indexOf(k) !== -1) {
+      var entry = learned[learnedKeys[i]];
+      if (typeof entry === 'string') {
+        return { categoryId: entry };
+      }
+      if (entry && typeof entry === 'object') {
+        return {
+          categoryId: entry.suggestedCategoryId || entry.categoryId || '',
+          txType: entry.txType || '',
+          loanPerson: entry.loanPerson || ''
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function classifyMerchantCategoryGas_(merchantRaw, state) {
+  var lower = stripAccentsGas_(String(merchantRaw || '').toLowerCase()).trim();
+  if (!lower) return 'imprevistos';
+
+  // 1. Memoria familiar de contactos aprendidos
+  var learnedMatch = lookupLearnedContactGas_(lower, state);
+  if (learnedMatch && learnedMatch.categoryId && learnedMatch.categoryId.indexOf('__') !== 0) {
+    return learnedMatch.categoryId;
+  }
+
+  // 2. Super-Diccionario Chileno Determinista
+  for (var r = 0; r < AUTO_MERCHANT_RULES_.length; r++) {
+    var rule = AUTO_MERCHANT_RULES_[r];
+    for (var w = 0; w < rule.kws.length; w++) {
+      if (lower.indexOf(rule.kws[w]) !== -1) {
+        return rule.cat;
+      }
+    }
+  }
+  return 'imprevistos';
+}
+
+function isVistaOrFanAccountGas_(rawText) {
+  var s = stripAccentsGas_(String(rawText || '').toLowerCase());
+  return /20-?49\b/.test(s) || /cuenta\s+(?:fan|vista)/.test(s);
+}
+
+function resolveApplePayMethodGas_(cardRaw, author) {
+  var c = stripAccentsGas_(String(cardRaw || '').toLowerCase());
+  if (c.indexOf('cmr') !== -1 || c.indexOf('falabella') !== -1 || c.indexOf('mastercard') !== -1 || c.indexOf('4022') !== -1 || c.indexOf('7858') !== -1 || c.indexOf('elite') !== -1) {
+    return 'cmr_falabella';
+  }
+  if (c.indexOf('santander') !== -1 || c.indexOf('mujer') !== -1 || c.indexOf('marie') !== -1) {
+    return 'cuenta_mujer';
+  }
+  if (c.indexOf('fan') !== -1 || c.indexOf('vista') !== -1 || c.indexOf('9054') !== -1 || c.indexOf('2049') !== -1) {
+    return 'bch_vista';
+  }
+  if (c.indexOf('corriente') !== -1 || c.indexOf('2400') !== -1 || c.indexOf('chile') !== -1) {
+    return 'bch_ctacte';
+  }
+  return author === 'ella' ? 'cuenta_mujer' : 'cmr_falabella';
+}
+
+function gmailFingerprintChannel_(fp) {
+  var s = String(fp || '');
+  if (!s) return '';
+  if (
+    s.indexOf('gmail_bch_') === 0 ||
+    s.indexOf('gmail_tef_') === 0 ||
+    s.indexOf('gmail_khipu_') === 0 ||
+    s.indexOf('gmail_cmr_pay_') === 0 ||
+    s.indexOf('gmail_bice_') === 0
+  ) {
+    return 'bank';
+  }
+  if (s.indexOf('gmail_') === 0) {
+    return 'receipt';
+  }
+  return 'other';
+}
+
+function integrateAutoTransactionGas_(state, cand, nowStr) {
+  var deletedMap = (state && state.deletedTransactionIds) || {};
+  if (cand.id && deletedMap[cand.id]) {
+    return { added: false, matchedExisting: false, transaction: null };
+  }
+
+  var txs = state.transactions || [];
+  var candYm = String(cand.date || '').slice(0, 7);
+
+  // 1. Verificar duplicado exacto por ID o bankFingerprint
+  for (var i = 0; i < txs.length; i++) {
+    var ex = txs[i];
+    if (ex.id === cand.id) {
+      return { added: false, matchedExisting: true, transaction: ex };
+    }
+    if (cand.bankFingerprint && ex.bankFingerprint && ex.bankFingerprint === cand.bankFingerprint) {
+      return { added: false, matchedExisting: true, transaction: ex };
+    }
+  }
+
+  // 2. Si enlaza una cuenta fija ya pagada en el mismo mes, no duplicar
+  if (cand.fixedTemplateId && candYm) {
+    for (var f = 0; f < txs.length; f++) {
+      var fTx = txs[f];
+      if (fTx.fixedTemplateId === cand.fixedTemplateId && resolveTxYm_(fTx) === candYm) {
+        if (cand.reconciled && !fTx.reconciled) {
+          fTx.reconciled = true;
+          if (cand.bankFingerprint && !fTx.bankFingerprint) fTx.bankFingerprint = cand.bankFingerprint;
+          fTx.updatedAt = nowStr;
+          return { added: false, matchedExisting: true, changedExisting: true, transaction: fTx };
+        }
+        return { added: false, matchedExisting: true, transaction: fTx };
+      }
+    }
+  }
+
+  // 3. Calce difuso contra gasto manual o de Apple Pay (±4 días y monto ±3% / $500)
+  for (var m = 0; m < txs.length; m++) {
+    var mTx = txs[m];
+    if (mTx.type !== cand.type) continue;
+    var dayDiff = daysBetweenIsoGas_(mTx.date, cand.date);
+    if (dayDiff > 4) continue;
+    var amtDiff = Math.abs(Number(mTx.amount || 0) - Number(cand.amount || 0));
+    var maxAmtTol = Math.max(500, Math.round(Number(cand.amount || 0) * 0.03));
+    if (amtDiff > maxAmtTol) continue;
+
+    // Si ambos vienen del mismo canal de correo con distinto fingerprint el mismo día (ej. 2 viajes Uber mismo monto), conservar ambos;
+    // pero si uno es recibo de comercio (Apple/Flow/Sencillito) y el otro es aviso de cargo bancario del mismo gasto, sí fusionar.
+    if (cand.sourceKind === 'gmail' && mTx.bankFingerprint && cand.bankFingerprint && mTx.bankFingerprint !== cand.bankFingerprint && String(mTx.id || '').indexOf('tx_gmail_') === 0) {
+      var chExisting = gmailFingerprintChannel_(mTx.bankFingerprint);
+      var chCand = gmailFingerprintChannel_(cand.bankFingerprint);
+      if (chExisting === chCand) {
+        continue;
+      }
+    }
+
+    // Si es Apple Pay entrando menos de 3 minutos después de un Apple Pay idéntico en el mismo comercio, bloquear doble disparo
+    if (cand.sourceKind === 'apple_pay' && String(mTx.id || '').indexOf('tx_apay_') === 0) {
+      var mLower = stripAccentsGas_(String(mTx.note || '').toLowerCase());
+      var cLower = stripAccentsGas_(String(cand.merchantRaw || cand.note || '').toLowerCase());
+      if (mLower === cLower && dayDiff === 0 && amtDiff === 0) {
+        return { added: false, matchedExisting: true, transaction: mTx };
+      }
+      continue;
+    }
+
+    // Enlazar movimiento manual / Apple Pay con comprobante de Gmail sin duplicar
+    var updatedExisting = false;
+    if (cand.reconciled && !mTx.reconciled) {
+      mTx.reconciled = true;
+      updatedExisting = true;
+    }
+    if (cand.bankFingerprint && !mTx.bankFingerprint) {
+      mTx.bankFingerprint = cand.bankFingerprint;
+      updatedExisting = true;
+    }
+    if (cand.fixedTemplateId && !mTx.fixedTemplateId) {
+      mTx.fixedTemplateId = cand.fixedTemplateId;
+      updatedExisting = true;
+    }
+    if (updatedExisting) {
+      mTx.updatedAt = nowStr;
+    }
+    return { added: false, matchedExisting: true, changedExisting: updatedExisting, transaction: mTx };
+  }
+
+  var finalTx = {
+    id: cand.id,
+    date: cand.date,
+    type: cand.type,
+    amount: cand.amount,
+    categoryId: cand.categoryId,
+    paymentMethod: cand.paymentMethod,
+    author: cand.author || 'el',
+    note: cand.note,
+    reconciled: Boolean(cand.reconciled),
+    createdAt: nowStr,
+    updatedAt: nowStr
+  };
+  if (cand.bankFingerprint) finalTx.bankFingerprint = cand.bankFingerprint;
+  if (cand.fixedTemplateId) finalTx.fixedTemplateId = cand.fixedTemplateId;
+  if (cand.loanPerson) finalTx.loanPerson = cand.loanPerson;
+
+  txs.push(finalTx);
+  return { added: true, matchedExisting: false, transaction: finalTx };
+}
+
+function processApplePayPayload_(existingState, body, nowStr) {
+  var state = ensureBaseStateGas_(existingState, nowStr);
+  var amount = parseClpAmountGas_(body && (body.amount || body.monto || body.value));
+  if (!(amount > 0)) {
+    return { status: 'error', message: 'Monto de Apple Pay inválido o vacío.' };
+  }
+  var merchant = String((body && (body.merchant || body.comercio || body.name || body.note)) || 'Compra Apple Pay').trim();
+  var rawAuthor = String((body && (body.author || body.user || body.autor)) || 'el').trim().toLowerCase();
+  var author = (rawAuthor === 'ella' || rawAuthor === 'marie') ? 'ella' : 'el';
+  var card = String((body && (body.card || body.tarjeta || body.pass || body.paymentMethod)) || '').trim();
+  var paymentMethod = PAYMENT_LABELS_[card] ? card : resolveApplePayMethodGas_(card, author);
+  var dateIso = parseDateToIsoGas_(body && body.date, nowStr.slice(0, 10));
+
+  var matchedFixed = matchFixedTemplateInGas_(merchant, amount, state.fixedTemplates);
+  var categoryId = matchedFixed ? (matchedFixed.categoryId || 'vivienda_fijos') : classifyMerchantCategoryGas_(merchant, state);
+
+  var slug = stripAccentsGas_(merchant.toLowerCase()).replace(/[^a-z0-9]+/g, '_').slice(0, 24) || 'compra';
+  var txId = 'tx_apay_' + dateIso.replace(/-/g, '') + '_' + amount + '_' + slug + '_' + nowStr.slice(11, 19).replace(/:/g, '');
+
+  var cand = {
+    id: txId,
+    date: dateIso,
+    type: 'expense',
+    amount: amount,
+    categoryId: categoryId,
+    paymentMethod: paymentMethod,
+    author: author,
+    merchantRaw: '[Apple Pay] ' + merchant,
+    note: '[Apple Pay] ' + merchant,
+    reconciled: false,
+    fixedTemplateId: matchedFixed ? matchedFixed.id : null,
+    sourceKind: 'apple_pay'
+  };
+
+  var res = integrateAutoTransactionGas_(state, cand, nowStr);
+  return {
+    status: 'ok',
+    added: res.added,
+    matchedExisting: res.matchedExisting,
+    changed: Boolean(res.added || res.changedExisting),
+    transaction: res.transaction,
+    state: state
+  };
+}
+
+/**
+ * Parsea un correo bancario/recibo real y devuelve 0, 1 o más candidatos de transacción deterministas (0 tokens).
+ */
+function parseBankEmailToCandidatesGas_(subjectRaw, fromRaw, msgDateIso, rawHtmlOrText, msgId, state) {
+  var subj = String(subjectRaw || '').trim();
+  var subjLower = stripAccentsGas_(subj.toLowerCase());
+  var fromLower = stripAccentsGas_(String(fromRaw || '').toLowerCase());
+  var text = stripHtmlToTextGas_(rawHtmlOrText);
+  var textNorm = text.replace(/\s+/g, ' ').trim();
+  var safeMsgId = String(msgId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'msg';
+  var wifeName = stripAccentsGas_(String((state && state.familyConfig && state.familyConfig.wifeName) || 'Marie').toLowerCase());
+  var out = [];
+
+  // 0. Ignorar traspasos entre cuentas propias de Mauricio (Cta. Cte. <-> Cuenta FAN)
+  if (subjLower.indexOf('transferencia entre mis cuentas') !== -1) {
+    return out;
+  }
+
+  // 1. Banco de Chile — Cargo en Cuenta (compras débito / cargos online)
+  if (fromLower.indexOf('bancochile') !== -1 && subjLower.indexOf('cargo en cuenta') !== -1) {
+    var mCargo = textNorm.match(/compra por\s+\$([\d.,]+)\s+con cargo a\s+Cuenta\s+([*\d]+)\s+en\s+(.+?)\s+el\s+(\d{2}\/\d{2}\/\d{4})/i);
+    if (mCargo) {
+      var amt1 = parseClpAmountGas_(mCargo[1]);
+      var acct1 = String(mCargo[2] || '');
+      var merch1 = String(mCargo[3] || '').trim();
+      var dt1 = parseDateToIsoGas_(mCargo[4], msgDateIso);
+      var pm1 = acct1.indexOf('2049') !== -1 ? 'bch_vista' : 'bch_ctacte';
+      if (amt1 > 0) {
+        var tpl1 = matchFixedTemplateInGas_(merch1, amt1, state.fixedTemplates);
+        var cat1 = tpl1 ? (tpl1.categoryId || 'vivienda_fijos') : classifyMerchantCategoryGas_(merch1, state);
+        out.push({
+          id: 'tx_gmail_' + safeMsgId,
+          date: dt1,
+          type: 'expense',
+          amount: amt1,
+          categoryId: cat1,
+          paymentMethod: pm1,
+          author: 'el',
+          note: '[Auto] ' + (tpl1 ? tpl1.name : merch1),
+          reconciled: true,
+          fixedTemplateId: tpl1 ? tpl1.id : null,
+          bankFingerprint: 'gmail_bch_cargo_' + safeMsgId,
+          sourceKind: 'gmail'
+        });
+      }
+    }
+    return out;
+  }
+
+  // 2. Banco de Chile — Pago de Tarjeta CMR ("Transferencias de Fondos a Tarjeta Cmr")
+  if (fromLower.indexOf('bancochile') !== -1 && subjLower.indexOf('tarjeta cmr') !== -1) {
+    var mCmrAmt = textNorm.match(/Monto\s+\$([\d.,]+)/i);
+    var mCmrDate = textNorm.match(/Fecha\s+(\d{2}\/\d{2}\/\d{4})/i);
+    var amtCmr = mCmrAmt ? parseClpAmountGas_(mCmrAmt[1]) : 0;
+    if (amtCmr > 0) {
+      var dtCmr = mCmrDate ? parseDateToIsoGas_(mCmrDate[1], msgDateIso) : msgDateIso;
+      var pmCmr = isVistaOrFanAccountGas_(textNorm) ? 'bch_vista' : 'bch_ctacte';
+      out.push({
+        id: 'tx_gmail_' + safeMsgId,
+        date: dtCmr,
+        type: 'cmr_payment',
+        amount: amtCmr,
+        categoryId: 'pago_tarjeta_cmr',
+        paymentMethod: pmCmr,
+        author: 'el',
+        note: '[Auto] Pago Facturación Tarjeta CMR',
+        reconciled: true,
+        bankFingerprint: 'gmail_cmr_pay_' + safeMsgId,
+        sourceKind: 'gmail'
+      });
+    }
+    return out;
+  }
+
+  // 3. Banco de Chile — Transferencias a Khipu (ej. Plan Celular Marie WOM)
+  if (fromLower.indexOf('bancochile') !== -1 && subjLower.indexOf('khipu') !== -1) {
+    var mKhAmt = textNorm.match(/Monto\s+\$([\d.,]+)/i);
+    var mKhDate = textNorm.match(/Fecha\s+(\d{2}\/\d{2}\/\d{4})/i);
+    var mKhMsg = textNorm.match(/Mensaje\s+(.+?)(?:Sigue estos consejos|Por tu seguridad|$)/i);
+    var amtKh = mKhAmt ? parseClpAmountGas_(mKhAmt[1]) : 0;
+    if (amtKh > 0) {
+      var dtKh = mKhDate ? parseDateToIsoGas_(mKhDate[1], msgDateIso) : msgDateIso;
+      var pmKh = isVistaOrFanAccountGas_(textNorm) ? 'bch_vista' : 'bch_ctacte';
+      var khConcept = mKhMsg ? mKhMsg[1].trim() : 'Pago Khipu';
+      var tplKh = matchFixedTemplateInGas_('khipu clbs ' + khConcept, amtKh, state.fixedTemplates);
+      out.push({
+        id: 'tx_gmail_' + safeMsgId,
+        date: dtKh,
+        type: 'expense',
+        amount: amtKh,
+        categoryId: tplKh ? (tplKh.categoryId || 'vivienda_fijos') : classifyMerchantCategoryGas_(khConcept, state),
+        paymentMethod: pmKh,
+        author: 'el',
+        note: '[Auto] ' + (tplKh ? tplKh.name : ('Khipu: ' + khConcept.slice(0, 50))),
+        reconciled: true,
+        fixedTemplateId: tplKh ? tplKh.id : null,
+        bankFingerprint: 'gmail_khipu_' + safeMsgId,
+        sourceKind: 'gmail'
+      });
+    }
+    return out;
+  }
+
+  // 4. Banco de Chile — Transferencia a Terceros (Aportes a Marie, Favores Mamá o Terceros)
+  if (fromLower.indexOf('bancochile') !== -1 && subjLower.indexOf('transferencia a terceros') !== -1) {
+    var mTefAmt = textNorm.match(/Monto\s+\$([\d.,]+)/i);
+    var mTefDest = textNorm.match(/Destino\s+Nombre y Apellido\s+(.+?)\s+Rut\s+([\dkK.\-]+)/i);
+    var mTefOrig = textNorm.match(/Origen\s+Tipo de Cuenta\s+(.+?)\s+N[º°o]?\s*de Cuenta\s+([\d\-]+)/i);
+    var mTefMsg = textNorm.match(/Mensaje\s*(.*?)\s*Fecha y Hora:/i);
+    var amtTef = mTefAmt ? parseClpAmountGas_(mTefAmt[1]) : 0;
+    if (amtTef > 0 && mTefDest) {
+      var destName = mTefDest[1].trim();
+      var destLower = stripAccentsGas_(destName.toLowerCase());
+      var msgNote = mTefMsg && mTefMsg[1] ? mTefMsg[1].trim() : '';
+      var msgLower = stripAccentsGas_(msgNote.toLowerCase());
+      var pmTef = (mTefOrig && stripAccentsGas_(mTefOrig[1].toLowerCase()).indexOf('vista') !== -1) ? 'bch_vista' : 'bch_ctacte';
+
+      // A) Aporte al Fondo Familiar de Marie
+      var learnedTef = lookupLearnedContactGas_(destName + ' ' + msgNote, state);
+      if (
+        destLower.indexOf('marie') !== -1 ||
+        (wifeName && wifeName.length > 2 && destLower.indexOf(wifeName) !== -1) ||
+        (learnedTef && learnedTef.txType === 'transfer_wife')
+      ) {
+        out.push({
+          id: 'tx_gmail_' + safeMsgId,
+          date: msgDateIso,
+          type: 'transfer_wife',
+          amount: amtTef,
+          categoryId: 'traspaso_interno',
+          paymentMethod: pmTef,
+          author: 'el',
+          note: '[Auto] Aporte a Fondo Familiar de Marie' + (msgNote ? ' (' + msgNote + ')' : ''),
+          reconciled: true,
+          bankFingerprint: 'gmail_tef_marie_' + safeMsgId,
+          sourceKind: 'gmail'
+        });
+        return out;
+      }
+
+      // B) Encargos / favores reembolsables (ej. Soluciones Estructurales / Mamá o contactos marcados como loan_given) -> No infla gasto
+      var isLoanContact =
+        (learnedTef && (learnedTef.txType === 'loan_given' || learnedTef.categoryId === '__loan_given__' || learnedTef.categoryId === 'prestamo_vaca')) ||
+        destLower.indexOf('soluciones estructurales') !== -1 ||
+        /\b(?:encargo|prestamo)\s+mama\b/.test(msgLower);
+      if (isLoanContact) {
+        var loanOwner = (learnedTef && learnedTef.loanPerson) || 'Mamá';
+        out.push({
+          id: 'tx_gmail_' + safeMsgId,
+          date: msgDateIso,
+          type: 'loan_given',
+          amount: amtTef,
+          categoryId: 'prestamo_vaca',
+          paymentMethod: pmTef,
+          author: 'el',
+          loanPerson: loanOwner,
+          note: '[Auto] Encargo ' + loanOwner + ' — ' + destName + (msgNote ? ' (' + msgNote + ')' : ''),
+          reconciled: true,
+          bankFingerprint: 'gmail_tef_loan_' + safeMsgId,
+          sourceKind: 'gmail'
+        });
+        return out;
+      }
+
+      // C) Otros terceros (usa contactos aprendidos o Imprevistos para revisión rápida)
+      var catTef = classifyMerchantCategoryGas_(destName + ' ' + msgNote, state);
+      out.push({
+        id: 'tx_gmail_' + safeMsgId,
+        date: msgDateIso,
+        type: 'expense',
+        amount: amtTef,
+        categoryId: catTef,
+        paymentMethod: pmTef,
+        author: 'el',
+        note: '[Auto] Transferencia a ' + destName + (msgNote ? ' — ' + msgNote : ''),
+        reconciled: true,
+        bankFingerprint: 'gmail_tef_' + safeMsgId,
+        sourceKind: 'gmail'
+      });
+    }
+    return out;
+  }
+
+  // 5. Banco BICE — Orden de Pago por Nómina (Sueldo Vias SpA)
+  if (fromLower.indexOf('bancobice') !== -1 && subjLower.indexOf('orden de pago por nomina') !== -1) {
+    var mNomAmt = textNorm.match(/Monto:\s*\$?([\d.,]+)/i);
+    var mNomDate = textNorm.match(/Fecha de Pago:\s*(\d{2}[\-\/]\d{2}[\-\/]\d{4})/i);
+    var amtNom = mNomAmt ? parseClpAmountGas_(mNomAmt[1]) : 0;
+    if (amtNom > 0) {
+      var dtNom = mNomDate ? parseDateToIsoGas_(mNomDate[1], msgDateIso) : msgDateIso;
+      out.push({
+        id: 'tx_gmail_' + safeMsgId,
+        date: dtNom,
+        type: 'income',
+        amount: amtNom,
+        categoryId: 'ingreso_sueldo',
+        paymentMethod: 'bch_ctacte',
+        author: 'el',
+        note: '[Auto] Sueldo Nómina Vias SpA',
+        reconciled: true,
+        bankFingerprint: 'gmail_bice_nomina_' + safeMsgId,
+        sourceKind: 'gmail'
+      });
+    }
+    return out;
+  }
+
+  // 6. Apple — "Tu recibo de Apple" (Gemini/20TB, iCloud+, Imou, Apple Music, SOSAFE)
+  if (fromLower.indexOf('email.apple.com') !== -1 && subjLower.indexOf('tu recibo de apple') !== -1) {
+    var mApTotal = textNorm.match(/(?:TOTAL|Visa\s*[•.\s]*\d{4})\s*\$([\d.,]+)/i);
+    var amtAp = mApTotal ? parseClpAmountGas_(mApTotal[1]) : 0;
+    if (amtAp > 0) {
+      var mApDate = textNorm.match(/(?:Factura|FECHA DEL RECIBO)\s+(\d{1,2}(?:\s+de\s+[a-zA-Z]+\s+de\s+20\d{2}|\/\d{2}\/20\d{2}))/i);
+      var dtAp = mApDate ? parseDateToIsoGas_(mApDate[1], msgDateIso) : msgDateIso;
+      var tplAp = matchFixedTemplateInGas_('apple.com/bill ' + textNorm.slice(0, 600), amtAp, state.fixedTemplates);
+      out.push({
+        id: 'tx_gmail_' + safeMsgId,
+        date: dtAp,
+        type: 'expense',
+        amount: amtAp,
+        categoryId: tplAp ? (tplAp.categoryId || 'suscripciones') : 'suscripciones',
+        paymentMethod: tplAp ? (tplAp.defaultPaymentMethod || 'bch_vista') : 'bch_vista',
+        author: 'el',
+        note: '[Auto] ' + (tplAp ? tplAp.name : 'Suscripción Apple'),
+        reconciled: true,
+        fixedTemplateId: tplAp ? tplAp.id : null,
+        bankFingerprint: 'gmail_apple_' + safeMsgId,
+        sourceKind: 'gmail'
+      });
+    }
+    return out;
+  }
+
+  // 7. Google Play — "El recibo de tu pedido de Google Play" (ej. Paramount+)
+  if (fromLower.indexOf('googleplay') !== -1 && subjLower.indexOf('recibo de tu pedido') !== -1) {
+    var mGpTotal = textNorm.match(/Total:\s*\$([\d.,]+)/i);
+    var amtGp = mGpTotal ? parseClpAmountGas_(mGpTotal[1]) : 0;
+    if (amtGp > 0) {
+      var tplGp = matchFixedTemplateInGas_('google play ' + textNorm.slice(0, 500), amtGp, state.fixedTemplates);
+      out.push({
+        id: 'tx_gmail_' + safeMsgId,
+        date: msgDateIso,
+        type: 'expense',
+        amount: amtGp,
+        categoryId: tplGp ? (tplGp.categoryId || 'suscripciones') : 'suscripciones',
+        paymentMethod: tplGp ? (tplGp.defaultPaymentMethod || 'bch_vista') : 'bch_vista',
+        author: 'el',
+        note: '[Auto] ' + (tplGp ? tplGp.name : 'Suscripción Google Play'),
+        reconciled: true,
+        fixedTemplateId: tplGp ? tplGp.id : null,
+        bankFingerprint: 'gmail_gplay_' + safeMsgId,
+        sourceKind: 'gmail'
+      });
+    }
+    return out;
+  }
+
+  // 8. Flow.cl — "Aviso de pago automático - Flow" (ej. Mega GO)
+  if (fromLower.indexOf('flow.cl') !== -1 && subjLower.indexOf('pago automatico') !== -1) {
+    var mFlAmt = textNorm.match(/Monto:\s*\$?([\d.,]+)\s*CLP/i);
+    var mFlDate = textNorm.match(/Fecha y hora:\s*(\d{2}[\-\/]\d{2}[\-\/]\d{4})/i);
+    var mFlConcept = textNorm.match(/Concepto:\s*(.+?)(?:N[º°] Orden|El cargo|$)/i);
+    var amtFl = mFlAmt ? parseClpAmountGas_(mFlAmt[1]) : 0;
+    if (amtFl > 0) {
+      var dtFl = mFlDate ? parseDateToIsoGas_(mFlDate[1], msgDateIso) : msgDateIso;
+      var conceptFl = mFlConcept ? mFlConcept[1].trim() : 'Pago Automático Flow';
+      var tplFl = matchFixedTemplateInGas_(conceptFl + ' megamedia', amtFl, state.fixedTemplates);
+      out.push({
+        id: 'tx_gmail_' + safeMsgId,
+        date: dtFl,
+        type: 'expense',
+        amount: amtFl,
+        categoryId: tplFl ? (tplFl.categoryId || 'suscripciones') : classifyMerchantCategoryGas_(conceptFl, state),
+        paymentMethod: tplFl ? (tplFl.defaultPaymentMethod || 'bch_vista') : 'bch_vista',
+        author: 'el',
+        note: '[Auto] ' + (tplFl ? tplFl.name : conceptFl.slice(0, 60)),
+        reconciled: true,
+        fixedTemplateId: tplFl ? tplFl.id : null,
+        bankFingerprint: 'gmail_flow_' + safeMsgId,
+        sourceKind: 'gmail'
+      });
+    }
+    return out;
+  }
+
+  // 9. VirtualPOS — "Comprobante de pago" (ej. PAT Fundación Las Rosas)
+  if (fromLower.indexOf('virtualpos') !== -1 && subjLower.indexOf('comprobante de pago') !== -1) {
+    var mVpAmt = textNorm.match(/pago por\s+\$([\d.,]+)/i);
+    var mVpDate = textNorm.match(/Con fecha\s+(\d{2}\/\d{2}\/\d{4})/i);
+    var mVpDest = textNorm.match(/entregado a\s+([^,]+),/i);
+    var amtVp = mVpAmt ? parseClpAmountGas_(mVpAmt[1]) : 0;
+    if (amtVp > 0) {
+      var dtVp = mVpDate ? parseDateToIsoGas_(mVpDate[1], msgDateIso) : msgDateIso;
+      var destVp = mVpDest ? mVpDest[1].trim() : 'Suscripción PAT VirtualPOS';
+      var tplVp = matchFixedTemplateInGas_(destVp + ' fundacion las rosas', amtVp, state.fixedTemplates);
+      out.push({
+        id: 'tx_gmail_' + safeMsgId,
+        date: dtVp,
+        type: 'expense',
+        amount: amtVp,
+        categoryId: tplVp ? (tplVp.categoryId || 'suscripciones') : 'suscripciones',
+        paymentMethod: tplVp ? (tplVp.defaultPaymentMethod || 'cmr_falabella') : 'cmr_falabella',
+        author: 'el',
+        note: '[Auto] ' + (tplVp ? tplVp.name : destVp),
+        reconciled: true,
+        fixedTemplateId: tplVp ? tplVp.id : null,
+        bankFingerprint: 'gmail_vpos_' + safeMsgId,
+        sourceKind: 'gmail'
+      });
+    }
+    return out;
+  }
+
+  // 10. Unired — "Comprobante de Pago" (ej. Autopistas TAG)
+  if (fromLower.indexOf('unired.pagototal.cl') !== -1 && subjLower.indexOf('comprobante de pago') !== -1) {
+    var mUnAmt = textNorm.match(/TOTAL PAGADO\s*:?\s*\$([\d.,]+)/i);
+    var amtUn = mUnAmt ? parseClpAmountGas_(mUnAmt[1]) : 0;
+    if (amtUn > 0) {
+      var tplUn = matchFixedTemplateInGas_('unired tag total', amtUn, state.fixedTemplates);
+      out.push({
+        id: 'tx_gmail_' + safeMsgId,
+        date: msgDateIso,
+        type: 'expense',
+        amount: amtUn,
+        categoryId: tplUn ? (tplUn.categoryId || 'transporte') : 'transporte',
+        paymentMethod: tplUn ? (tplUn.defaultPaymentMethod || 'cmr_falabella') : 'cmr_falabella',
+        author: 'el',
+        note: '[Auto] ' + (tplUn ? tplUn.name : 'Pago Cuentas Unired'),
+        reconciled: true,
+        fixedTemplateId: tplUn ? tplUn.id : null,
+        bankFingerprint: 'gmail_unired_' + safeMsgId,
+        sourceKind: 'gmail'
+      });
+    }
+    return out;
+  }
+
+  // 11. Sencillito — "Tu comprobante Sencillito.com" (desglose por empresa: Enel, Aguas Andinas, Autopistas)
+  if (fromLower.indexOf('sencillito.com') !== -1 && subjLower.indexOf('tu comprobante sencillito') !== -1) {
+    var itemRegex = /Empresa\s+(.+?)\s+Cliente\s+[\dkK.\-]+\s+\$([\d.,]+)\s+Id Trx:\s*(\d+)/gi;
+    var matchItem;
+    var pmSen = isVistaOrFanAccountGas_(textNorm) ? 'bch_vista' : 'bch_ctacte';
+    while ((matchItem = itemRegex.exec(textNorm)) !== null) {
+      var empName = matchItem[1].trim();
+      var empAmt = parseClpAmountGas_(matchItem[2]);
+      var trxId = matchItem[3];
+      if (empAmt > 0) {
+        var tplSen = matchFixedTemplateInGas_(empName, empAmt, state.fixedTemplates);
+        out.push({
+          id: 'tx_gmail_' + safeMsgId + '_' + trxId,
+          date: msgDateIso,
+          type: 'expense',
+          amount: empAmt,
+          categoryId: tplSen ? (tplSen.categoryId || 'vivienda_fijos') : classifyMerchantCategoryGas_(empName, state),
+          paymentMethod: pmSen,
+          author: 'el',
+          note: '[Auto] ' + (tplSen ? tplSen.name : ('Sencillito: ' + empName)),
+          reconciled: true,
+          fixedTemplateId: tplSen ? tplSen.id : null,
+          bankFingerprint: 'gmail_sencillito_' + trxId,
+          sourceKind: 'gmail'
+        });
+      }
+    }
+    return out;
+  }
+
+  return out;
+}
+
+function loadProcessedGmailIdsGas_() {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var raw = props.getProperty(PROCESSED_GMAIL_PROP_KEY_);
+    var arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveProcessedGmailIdsGas_(idsArray) {
+  try {
+    var trimmed = (idsArray || []).slice(-450);
+    PropertiesService.getScriptProperties().setProperty(PROCESSED_GMAIL_PROP_KEY_, JSON.stringify(trimmed));
+  } catch (e) {}
+}
+
+function scanGmailIntoState_(existingState, daysBack, nowStr) {
+  var state = ensureBaseStateGas_(existingState, nowStr);
+  var days = Math.max(1, Math.min(30, Number(daysBack || 7)));
+  var query =
+    'newer_than:' + days + 'd (' +
+    'from:enviodigital@bancochile.cl OR ' +
+    'from:serviciodetransferencias@bancochile.cl OR ' +
+    'from:biceinforma@bancobice.cl OR ' +
+    'from:no_reply@email.apple.com OR ' +
+    'from:googleplay-noreply@google.com OR ' +
+    'from:info@flow.cl OR ' +
+    'from:virtualpos.info OR ' +
+    'from:comprobante@unired.pagototal.cl OR ' +
+    'from:no-reply@sencillito.com' +
+    ')';
+
+  var threads = GmailApp.search(query, 0, 50);
+  var processedIds = loadProcessedGmailIdsGas_();
+  var processedSet = {};
+  for (var p = 0; p < processedIds.length; p++) {
+    processedSet[processedIds[p]] = true;
+  }
+
+  var importedCount = 0;
+  var reconciledCount = 0;
+  var scannedMessages = 0;
+  var anyStateChanged = false;
+
+  for (var t = threads.length - 1; t >= 0; t--) {
+    var msgs = threads[t].getMessages();
+    for (var m = 0; m < msgs.length; m++) {
+      var msg = msgs[m];
+      var msgId = msg.getId();
+      if (processedSet[msgId]) continue;
+
+      scannedMessages++;
+      var msgDateObj = msg.getDate();
+      var msgDateIso = Utilities.formatDate(msgDateObj, Session.getScriptTimeZone() || 'America/Santiago', 'yyyy-MM-dd');
+      var bodySource = msg.getBody() || msg.getPlainBody() || '';
+      var candidates = parseBankEmailToCandidatesGas_(
+        msg.getSubject(),
+        msg.getFrom(),
+        msgDateIso,
+        bodySource,
+        msgId,
+        state
+      );
+
+      for (var c = 0; c < candidates.length; c++) {
+        var res = integrateAutoTransactionGas_(state, candidates[c], nowStr);
+        if (res.added) {
+          importedCount++;
+          anyStateChanged = true;
+        } else if (res.changedExisting) {
+          reconciledCount++;
+          anyStateChanged = true;
+        }
+      }
+
+      processedSet[msgId] = true;
+      processedIds.push(msgId);
+    }
+  }
+
+  if (scannedMessages > 0) {
+    saveProcessedGmailIdsGas_(processedIds);
+  }
+
+  return {
+    state: state,
+    importedCount: importedCount,
+    reconciledCount: reconciledCount,
+    scannedMessages: scannedMessages,
+    changed: anyStateChanged
+  };
+}
+
+/**
+ * Función ejecutada automáticamente cada 1 hora por el Trigger de Google Apps Script (0 tokens, Mac apagado).
+ */
+function syncBankEmailsFromGmail() {
+  var lock = LockService.getScriptLock();
+  try {
+    if (!lock.tryLock(10000)) return;
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var dbSheet = getOrCreateDbSheet_(ss);
+    var dbData = readDbStateFromSheet_(dbSheet);
+    var nowStr = new Date().toISOString();
+    var res = scanGmailIntoState_(dbData.state, 7, nowStr);
+    if (res.changed) {
+      res.state.lastUpdated = nowStr;
+      writeDbStateToSheet_(dbSheet, res.state, nowStr);
+      updateReadableSheets_(ss, res.state);
+    }
+    Logger.log(
+      'Finanzas Familiar Auto-Gmail: revisados=' + res.scannedMessages +
+      ', nuevos=' + res.importedCount +
+      ', conciliados=' + res.reconciledCount
+    );
+  } finally {
+    try {
+      lock.releaseLock();
+    } catch (ignore) {}
+  }
+}
+
+/**
+ * EJECUTAR UNA SOLA VEZ EN APPS SCRIPT:
+ * Autoriza lectura de Gmail, crea el disparador automático cada 1 hora y realiza la primera importación.
+ */
+function instalarAutomatizacionDiariaGmail() {
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'syncBankEmailsFromGmail') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger('syncBankEmailsFromGmail')
+    .timeBased()
+    .everyHours(1)
+    .create();
+
+  syncBankEmailsFromGmail();
+  Logger.log('✅ Automatización instalada con éxito: Gmail se sincronizará cada 1 hora (0 tokens).');
 }

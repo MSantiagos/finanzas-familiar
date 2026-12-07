@@ -1310,6 +1310,59 @@ export async function pullStateFromGoogleSheets(webhookUrl, currentState = null)
   return null;
 }
 
+export async function triggerGmailSyncOnGoogleSheets(webhookUrl, currentState = null, daysBack = 7) {
+  if (!webhookUrl || !webhookUrl.startsWith('https://script.google.com/')) {
+    throw new Error('URL de Google Apps Script inválida.');
+  }
+
+  const prefs = loadUserPrefs();
+  const syncPin = String(prefs.syncPin || currentState?.sharedIntegrations?.syncPin || '').trim();
+  const safeDays = Math.max(1, Math.min(30, Number(daysBack) || 7));
+
+  const response = await fetch(webhookUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'text/plain;charset=utf-8'
+    },
+    body: JSON.stringify({
+      action: 'SYNC_GMAIL',
+      syncPin,
+      daysBack: safeDays
+    }),
+    redirect: 'follow'
+  });
+
+  if (!response.ok) {
+    throw new Error(`Error HTTP ${response.status} al sincronizar correos de Gmail`);
+  }
+
+  const result = await response.json();
+  if (!result || result.status === 'error') {
+    throw new Error(result?.message || 'Error devuelto por Google Apps Script');
+  }
+
+  const needsScriptUpdate = typeof result.importedCount !== 'number';
+  let mergedState = currentState || loadState();
+
+  if (result.payload && Array.isArray(result.payload.transactions)) {
+    mergedState = mergeFamilyStates(mergedState, result.payload);
+    saveState(mergedState, { skipCloudSync: true });
+    clearPendingSync('googleSheets');
+    const latestPrefs = loadUserPrefs();
+    latestPrefs.lastSyncAt = new Date().toISOString();
+    latestPrefs.lastSyncStatus = 'synced';
+    saveUserPrefs(latestPrefs);
+  }
+
+  return {
+    needsScriptUpdate,
+    importedCount: Number(result.importedCount || 0),
+    reconciledCount: Number(result.reconciledCount || 0),
+    scannedMessages: Number(result.scannedMessages || 0),
+    state: mergedState
+  };
+}
+
 export function exportStateToJsonString(state = null) {
   const effective = state || loadState();
   return JSON.stringify(effective, null, 2);

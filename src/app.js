@@ -1,7 +1,7 @@
 import {
   PAYMENT_METHODS,
   SAMPLE_BANK_STATEMENT_TEXT
-} from './data/defaults.js?v=25';
+} from './data/defaults.js?v=26';
 import {
   loadState,
   saveState,
@@ -13,12 +13,13 @@ import {
   getTodayISO,
   pushStateToGoogleSheets,
   pullStateFromGoogleSheets,
+  triggerGmailSyncOnGoogleSheets,
   syncFromLocalWifiServer,
   syncFromCloudGoogleSheets,
   setupAutoOnlineSync,
   exportStateToJsonString,
   importStateFromJsonString
-} from './services/storage.js?v=25';
+} from './services/storage.js?v=26';
 import {
   parseBankStatementText,
   reconcileStatementRows,
@@ -28,19 +29,19 @@ import {
   formatLiveCLPInput,
   normalizeContactKey,
   extractContactDisplayName
-} from './services/reconciler.js?v=25';
+} from './services/reconciler.js?v=26';
 import {
   scanReceiptWithGemini,
   classifyStatementRowsWithGemini,
   getDemoScannedReceipt,
   generateMonthlyFamilyAuditWithGemini
-} from './services/geminiScanner.js?v=25';
-import { exportStateToExcel } from './services/excelExport.js?v=25';
+} from './services/geminiScanner.js?v=26';
+import { exportStateToExcel } from './services/excelExport.js?v=26';
 import {
   parseQuickNaturalExpense,
   buildInstallmentTransactions,
   getQuickPresetsForAuthor
-} from './services/smartInput.js?v=25';
+} from './services/smartInput.js?v=26';
 import {
   resolveTxBudgetMonth,
   calculateMonthlyFinancialSummary,
@@ -58,7 +59,7 @@ import {
   getAnnualSubscriptionsForMonth,
   applyDynamicAnnualSubscriptionsToMonthBudget,
   buildCoupleWhatsAppMessages
-} from './domain/financialEngine.js?v=25';
+} from './domain/financialEngine.js?v=26';
 
 // Estado global en memoria de la aplicación
 let appState = loadState();
@@ -3698,6 +3699,10 @@ function renderCloudTab() {
   const localWifiUrl = `http://${detectedLocalIp}:8090`;
   const isInstalledApp = isRunningAsInstalledApp();
   const devicePlatform = detectDevicePlatform();
+  const activeAuthorCode = userPrefs.activeAuthor === 'ella' ? 'ella' : 'el';
+  const husbandName = appState.familyConfig?.husbandName || 'Mauricio';
+  const wifeName = appState.familyConfig?.wifeName || 'Marie';
+  const activeAuthorName = activeAuthorCode === 'ella' ? wifeName : husbandName;
 
   return `
     <section class="card-panel install-app-panel" style="margin-bottom:16px;">
@@ -3835,6 +3840,38 @@ function renderCloudTab() {
           <button type="button" class="btn-secondary" data-action="sync-down-sheets">
             🔄 Fusionar Ahora
           </button>
+        </div>
+
+        <div class="setup-guide-box" style="margin-bottom:12px;border-color:var(--primary-accent);">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;">
+            <h4 style="margin:0;">⚡ Automatización Diaria 0 Tokens (Gmail 24/7 + Apple Pay)</h4>
+            <span class="rec-status-pill pill-matched" style="font-size:0.7rem;">0 Tokens IA · 100% Reglas</span>
+          </div>
+          <p style="margin:6px 0 10px;color:var(--text-secondary);line-height:1.4;">
+            Lee tus avisos de <strong>Banco de Chile</strong>, recibos de suscripciones y compras con <strong>Apple Pay (CMR / Débito)</strong> sin gastar tokens y con tu Mac apagado. Deduplica automáticamente para no contar 2 veces el mismo gasto.
+          </p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+            <button type="button" class="btn-primary" data-action="sync-gmail-now" style="font-size:0.78rem;padding:7px 12px;">
+              📩 Leer Correos Bancarios Gmail Ahora
+            </button>
+            <button type="button" class="btn-secondary-sm" data-action="copy-apple-pay-json">
+              🍎 Copiar JSON Apple Pay (${escapeHtml(activeAuthorName)})
+            </button>
+            <button type="button" class="btn-secondary-sm" data-action="copy-webhook-url">
+              🔗 Copiar URL Webhook
+            </button>
+          </div>
+          <details style="margin-top:6px;">
+            <summary style="cursor:pointer;font-weight:600;color:var(--primary-accent);">
+              📖 Cómo activar el lector Gmail cada 1 hora y el Atajo Apple Pay en iPhone (1 sola vez)
+            </summary>
+            <ol class="setup-steps" style="margin-top:8px;">
+              <li><strong>Actualizar motor en Google Sheets (45 seg):</strong> Toca <em>"📋 Copiar Código Google Apps Script"</em> abajo, abre tu hoja <em>Finanzas Familiar</em> → <strong>Extensiones → Apps Script</strong>, reemplaza todo el código y guarda.</li>
+              <li><strong>Activar Gmail 24/7:</strong> Arriba junto a <code>▷ Ejecutar</code>, elige <code>instalarAutomatizacionDiariaGmail</code> y presiona <code>▷ Ejecutar</code> una vez (acepta el permiso de lectura).</li>
+              <li><strong>Publicar sin cambiar tu link:</strong> Haz clic en <strong>Implementar → Gestionar implementaciones → ✏️ Editar → Versión: Nueva versión → Implementar</strong>.</li>
+              <li><strong>Apple Pay instantáneo en iPhone (CMR y tarjetas):</strong> Abre la app <strong>Atajos</strong> → <strong>Automatización</strong> → <strong>+</strong> → <strong>Transacción</strong> → marca tus tarjetas y elige <strong>Ejecutar inmediatamente</strong> → agrega <strong>Obtener contenido de URL</strong> con tu URL Webhook, método <code>POST</code> y cuerpo <code>JSON</code> con: <code>action</code> = <code>APPLE_PAY</code>, <code>amount</code> = variable <em>Monto</em>, <code>merchant</code> = variable <em>Comercio o Nombre</em>, <code>card</code> = variable <em>Tarjeta o pase</em> y <code>author</code> = <code>${escapeHtml(activeAuthorCode)}</code>${syncPin ? ' (más <code>syncPin</code> con tu PIN familiar)' : ''}.</li>
+            </ol>
+          </details>
         </div>
 
         <div class="setup-guide-box">
@@ -6881,6 +6918,98 @@ document.addEventListener('click', async (e) => {
     saveState(appState);
     showToast('🔑 Clave Gemini guardada y sincronizada en tus dispositivos familiares', 'success');
     renderApp();
+    return;
+  }
+
+  if (action === 'sync-gmail-now') {
+    const url =
+      extractWebhookUrl(document.getElementById('gsheets-url-input')?.value) ||
+      userPrefs.googleSheetsWebhookUrl ||
+      appState.sharedIntegrations?.googleSheetsWebhookUrl;
+    const pinEl = document.getElementById('sync-pin-input');
+    if (pinEl) {
+      const pinVal = pinEl.value.trim();
+      userPrefs.syncPin = pinVal;
+      saveUserPrefs(userPrefs);
+      if (!appState.sharedIntegrations) appState.sharedIntegrations = {};
+      appState.sharedIntegrations.syncPin = pinVal;
+    }
+    if (!url) {
+      showToast('Primero pega y guarda la URL de tu Google Apps Script.', 'error');
+      return;
+    }
+    try {
+      showToast('📩 Revisando comprobantes bancarios recientes en Gmail (0 tokens)...', 'success');
+      const res = await triggerGmailSyncOnGoogleSheets(url, appState, 7);
+      if (res.state) {
+        appState = res.state;
+      }
+      if (res.needsScriptUpdate) {
+        showToast(
+          '⚠️ Primero pega el nuevo código en Extensiones → Apps Script y publica "Nueva versión" en Gestionar implementaciones.',
+          'error'
+        );
+      } else if (res.importedCount > 0 || res.reconciledCount > 0) {
+        showToast(
+          `✅ Gmail al día: ${res.importedCount} movimiento(s) nuevo(s) y ${res.reconciledCount} conciliado(s).`,
+          'success'
+        );
+      } else {
+        showToast(
+          `📩 Gmail al día: sin movimientos bancarios nuevos (${res.scannedMessages} correo(s) nuevo(s) revisado(s)).`,
+          'success'
+        );
+      }
+      renderApp();
+    } catch (err) {
+      showToast(`Error al leer Gmail: ${err.message}`, 'error');
+    }
+    return;
+  }
+
+  if (action === 'copy-webhook-url') {
+    const url =
+      extractWebhookUrl(document.getElementById('gsheets-url-input')?.value) ||
+      userPrefs.googleSheetsWebhookUrl ||
+      appState.sharedIntegrations?.googleSheetsWebhookUrl ||
+      '';
+    if (!url) {
+      showToast('Aún no hay una URL de Google Apps Script configurada.', 'error');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast('🔗 URL Webhook copiada para tu Atajo de Apple Pay en iPhone.', 'success');
+    } catch {
+      prompt('Copia tu URL Webhook:', url);
+    }
+    return;
+  }
+
+  if (action === 'copy-apple-pay-json') {
+    const activeAuthorCode = userPrefs.activeAuthor === 'ella' ? 'ella' : 'el';
+    const pinVal =
+      document.getElementById('sync-pin-input')?.value?.trim() ||
+      userPrefs.syncPin ||
+      appState.sharedIntegrations?.syncPin ||
+      '';
+    const samplePayload = {
+      action: 'APPLE_PAY',
+      amount: '[Variable Monto de la Transacción]',
+      merchant: '[Variable Comercio o Nombre]',
+      card: '[Variable Tarjeta o Pase]',
+      author: activeAuthorCode
+    };
+    if (pinVal) {
+      samplePayload.syncPin = pinVal;
+    }
+    const jsonText = JSON.stringify(samplePayload, null, 2);
+    try {
+      await navigator.clipboard.writeText(jsonText);
+      showToast('🍎 Plantilla JSON de Apple Pay copiada al portapapeles.', 'success');
+    } catch {
+      prompt('Plantilla JSON para Atajos de iPhone (Apple Pay):', jsonText);
+    }
     return;
   }
 

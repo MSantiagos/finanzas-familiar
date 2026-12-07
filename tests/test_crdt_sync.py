@@ -480,6 +480,7 @@ class TestCRDTMergeEngine(unittest.TestCase):
                 os.path.join(root_dir, "src", "services", "smartInput.js"),
                 os.path.join(root_dir, "src", "app.js"),
                 os.path.join(root_dir, "sw.js"),
+                os.path.join(root_dir, "google-sheets-sync", "Code.gs"),
             ]
             for js_file in js_files:
                 with open(js_file, "r", encoding="utf-8") as jf:
@@ -659,6 +660,327 @@ class TestCRDTMergeEngine(unittest.TestCase):
         res = subprocess.run([jsc_path, "-e", test_script], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"Error en pruebas Fase 3 JSC: {res.stdout} {res.stderr}")
         self.assertIn("FASE3_OK", res.stdout)
+
+    def test_code_gs_gmail_and_apple_pay_automation(self):
+        """Valida en JavaScriptCore el lector determinista de correos Gmail (11 formatos) y el webhook Apple Pay con deduplicación."""
+        jsc_path = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+        if not os.path.exists(jsc_path):
+            self.skipTest("JavaScriptCore no disponible")
+
+        import subprocess
+
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root_dir, "google-sheets-sync", "Code.gs"), "r", encoding="utf-8") as f:
+            code_gs = f.read()
+
+        test_script = f"""
+        {code_gs}
+
+        function assertEq(actual, expected, msg) {{
+          if (actual !== expected) {{
+            throw new Error(msg + " — esperado: " + JSON.stringify(expected) + ", recibido: " + JSON.stringify(actual));
+          }}
+        }}
+
+        // 1. Parseo de montos CLP en formatos chilenos, Apple US y Apple Pay iOS
+        assertEq(parseClpAmountGas_("$15.990"), 15990, "CLP con puntos");
+        assertEq(parseClpAmountGas_("15.990,00"), 15990, "Apple Pay iOS con decimales coma");
+        assertEq(parseClpAmountGas_("$89,990"), 89990, "Recibo Apple con coma de miles");
+        assertEq(parseClpAmountGas_("15990.00"), 15990, "Monto con .00 decimal");
+        assertEq(parseClpAmountGas_(1212820), 1212820, "Monto numérico directo");
+
+        var baseState = ensureBaseStateGas_({{
+          familyConfig: {{ husbandName: "Mauricio", wifeName: "Marie" }},
+          fixedTemplates: [
+            {{ id: "fix_arriendo", name: "Arriendo Departamento", categoryId: "vivienda_fijos", estimatedAmount: 1212820, defaultPaymentMethod: "bch_ctacte" }},
+            {{ id: "fix_luz", name: "Luz (Enel)", categoryId: "vivienda_fijos", estimatedAmount: 35000, defaultPaymentMethod: "bch_ctacte" }},
+            {{ id: "fix_agua", name: "Agua (Aguas Andinas)", categoryId: "vivienda_fijos", estimatedAmount: 22000, defaultPaymentMethod: "bch_ctacte" }},
+            {{ id: "fix_khipu_servicios", name: "Plan Celular Marie — WOM", categoryId: "vivienda_fijos", estimatedAmount: 11595, defaultPaymentMethod: "bch_vista" }},
+            {{ id: "fix_tag_autopistas", name: "Autopistas TAG (Unired)", categoryId: "transporte", estimatedAmount: 45000, defaultPaymentMethod: "cmr_falabella" }},
+            {{ id: "fix_sub_netflix", name: "Netflix", categoryId: "suscripciones", estimatedAmount: 13250, defaultPaymentMethod: "bch_ctacte" }},
+            {{ id: "fix_sub_gemini_ultra", name: "Google AI Ultra (20 TB)", categoryId: "suscripciones", estimatedAmount: 89990, defaultPaymentMethod: "bch_vista" }},
+            {{ id: "fix_sub_icloud", name: "Apple iCloud+ 2 TB", categoryId: "suscripciones", estimatedAmount: 10990, defaultPaymentMethod: "bch_vista" }},
+            {{ id: "fix_sub_imou", name: "Cámara Bebé Imou", categoryId: "suscripciones", estimatedAmount: 9990, defaultPaymentMethod: "bch_vista" }},
+            {{ id: "fix_sub_paramount", name: "Paramount+", categoryId: "suscripciones", estimatedAmount: 5690, defaultPaymentMethod: "bch_vista" }},
+            {{ id: "fix_sub_megago", name: "Mega GO", categoryId: "suscripciones", estimatedAmount: 4490, defaultPaymentMethod: "bch_vista" }},
+            {{ id: "fix_sub_fundacion_rosas", name: "Fundación Las Rosas", categoryId: "suscripciones", estimatedAmount: 5000, defaultPaymentMethod: "cmr_falabella" }}
+          ],
+          learnedContacts: {{
+            "encargos familia": {{ flow: "out", txType: "loan_given", loanPerson: "Mamá" }}
+          }},
+          transactions: [],
+          deletedTransactionIds: {{}}
+        }}, "2026-12-06T12:00:00.000Z");
+
+        // 2. Banco de Chile — Cargo en Cuenta (Arriendo + Netflix + Cuenta FAN ****2049)
+        var cArriendo = parseBankEmailToCandidatesGas_(
+          "Cargo en Cuenta",
+          "enviodigital@bancochile.cl",
+          "2026-12-05",
+          "<p>Te informamos que se ha realizado una compra por $1.212.820 con cargo a Cuenta ****2400 en OtrosPagoscom el 05/12/2026 a las 10:12.</p>",
+          "msg_arriendo_1",
+          baseState
+        );
+        assertEq(cArriendo.length, 1, "Debe detectar Cargo en Cuenta Arriendo");
+        assertEq(cArriendo[0].amount, 1212820, "Monto arriendo");
+        assertEq(cArriendo[0].paymentMethod, "bch_ctacte", "Cuenta ****2400 -> bch_ctacte");
+        assertEq(cArriendo[0].fixedTemplateId, "fix_arriendo", "Debe enlazar fix_arriendo");
+
+        var cNetflix = parseBankEmailToCandidatesGas_(
+          "Cargo en Cuenta",
+          "enviodigital@bancochile.cl",
+          "2026-12-23",
+          "Se ha realizado una compra por $13.250 con cargo a Cuenta ****2400 en NETFLIX.COM el 23/12/2026.",
+          "msg_netflix_1",
+          baseState
+        );
+        assertEq(cNetflix[0].fixedTemplateId, "fix_sub_netflix", "Debe enlazar fix_sub_netflix");
+        assertEq(cNetflix[0].categoryId, "suscripciones", "Categoría suscripciones");
+
+        // 3. Banco de Chile — Ignorar Transferencia entre Mis Cuentas
+        var cSelf = parseBankEmailToCandidatesGas_(
+          "Transferencia entre Mis Cuentas",
+          "serviciodetransferencias@bancochile.cl",
+          "2026-12-06",
+          "Monto $150.000 entre tus cuentas",
+          "msg_self_1",
+          baseState
+        );
+        assertEq(cSelf.length, 0, "Traspaso entre cuentas propias debe ignorarse");
+
+        // 4. Banco de Chile — Pago Tarjeta CMR y Khipu WOM
+        var cCmrPay = parseBankEmailToCandidatesGas_(
+          "Transferencias de Fondos a Tarjeta Cmr",
+          "serviciodetransferencias@bancochile.cl",
+          "2026-12-05",
+          "Comprobante Monto $339.960 Fecha 05/12/2026 Cuenta Corriente",
+          "msg_cmr_1",
+          baseState
+        );
+        assertEq(cCmrPay[0].type, "cmr_payment", "Pago CMR debe ser cmr_payment");
+        assertEq(cCmrPay[0].amount, 339960, "Monto pago CMR");
+
+        var cKhipu = parseBankEmailToCandidatesGas_(
+          "Transferencias de Fondos a Khipu Clbs F",
+          "serviciodetransferencias@bancochile.cl",
+          "2026-12-04",
+          "Monto $11.595 Fecha 04/12/2026 Cuenta FAN Mensaje Pago WOM SpA Por tu seguridad no compartas claves",
+          "msg_khipu_1",
+          baseState
+        );
+        assertEq(cKhipu[0].fixedTemplateId, "fix_khipu_servicios", "Khipu WOM -> fix_khipu_servicios");
+        assertEq(cKhipu[0].paymentMethod, "bch_vista", "Cuenta FAN -> bch_vista");
+
+        // 5. Banco de Chile — Transferencia a Terceros (Marie vs Encargo reembolsable Mamá)
+        var cMarie = parseBankEmailToCandidatesGas_(
+          "Transferencia a Terceros",
+          "serviciodetransferencias@bancochile.cl",
+          "2026-12-06",
+          "Monto $250.000 Destino Nombre y Apellido Marie Elise Rut 17.000.000-0 Origen Tipo de Cuenta Cuenta Corriente Nº de Cuenta 00-000-2400 Mensaje mes casa Fecha y Hora: 06/12/2026",
+          "msg_tef_marie",
+          baseState
+        );
+        assertEq(cMarie[0].type, "transfer_wife", "Transferencia a Marie -> transfer_wife");
+
+        var cLoanMama = parseBankEmailToCandidatesGas_(
+          "Transferencia a Terceros",
+          "serviciodetransferencias@bancochile.cl",
+          "2026-12-06",
+          "Monto $48.000 Destino Nombre y Apellido Soluciones Estructurales SpA Rut 76.000.000-1 Origen Tipo de Cuenta Cuenta Vista Nº de Cuenta 00-000-20-49 Mensaje materiales Fecha y Hora: 06/12/2026",
+          "msg_tef_mama",
+          baseState
+        );
+        assertEq(cLoanMama[0].type, "loan_given", "Transferencia encargo Mamá -> loan_given");
+        assertEq(cLoanMama[0].loanPerson, "Mamá", "Debe asignar Mamá como deudor");
+        assertEq(cLoanMama[0].paymentMethod, "bch_vista", "Cuenta Vista 20-49 -> bch_vista");
+
+        // 6. Banco BICE Nómina + Apple ($89.990 vs $10.990 vs $9.990) + Google Play + Flow + VirtualPOS + Unired + Sencillito
+        var cBice = parseBankEmailToCandidatesGas_(
+          "Orden de Pago por Nómina",
+          "biceinforma@bancobice.cl",
+          "2026-11-30",
+          "Se ha procesado pago Monto: $1.950.807 Fecha de Pago: 30-11-2026",
+          "msg_bice_1",
+          baseState
+        );
+        assertEq(cBice[0].type, "income", "Nómina BICE -> income");
+        assertEq(cBice[0].amount, 1950807, "Monto sueldo líquido");
+
+        var cApUltra = parseBankEmailToCandidatesGas_(
+          "Tu recibo de Apple",
+          "no_reply@email.apple.com",
+          "2026-12-05",
+          "FECHA DEL RECIBO 5 de diciembre de 2026 Google One 20 TB TOTAL $89,990",
+          "msg_ap_1",
+          baseState
+        );
+        assertEq(cApUltra[0].fixedTemplateId, "fix_sub_gemini_ultra", "Apple $89.990 -> fix_sub_gemini_ultra");
+        assertEq(cApUltra[0].date, "2026-12-05", "Fecha español -> ISO");
+
+        var cApIcloud = parseBankEmailToCandidatesGas_(
+          "Tu recibo de Apple",
+          "no_reply@email.apple.com",
+          "2026-12-09",
+          "iCloud+ con 2 TB de almacenamiento TOTAL $10.990",
+          "msg_ap_2",
+          baseState
+        );
+        assertEq(cApIcloud[0].fixedTemplateId, "fix_sub_icloud", "Apple $10.990 -> fix_sub_icloud");
+
+        var cApImou = parseBankEmailToCandidatesGas_(
+          "Tu recibo de Apple",
+          "no_reply@email.apple.com",
+          "2026-12-14",
+          "Suscripción App Store TOTAL $9.990",
+          "msg_ap_3",
+          baseState
+        );
+        assertEq(cApImou[0].fixedTemplateId, "fix_sub_imou", "Apple $9.990 -> fix_sub_imou sin confundir con iCloud $10.990");
+
+        var cGplay = parseBankEmailToCandidatesGas_(
+          "El recibo de tu pedido de Google Play",
+          "googleplay-noreply@google.com",
+          "2026-12-11",
+          "Paramount+ Mensual Total: $5.690",
+          "msg_gp_1",
+          baseState
+        );
+        assertEq(cGplay[0].fixedTemplateId, "fix_sub_paramount", "Google Play -> fix_sub_paramount");
+
+        var cFlow = parseBankEmailToCandidatesGas_(
+          "Aviso de pago automático - Flow",
+          "info@flow.cl",
+          "2026-12-22",
+          "Concepto: Suscripcion Mega GO Nº Orden 123 Monto: 4.490 CLP Fecha y hora: 22-12-2026 08:10",
+          "msg_flow_1",
+          baseState
+        );
+        assertEq(cFlow[0].fixedTemplateId, "fix_sub_megago", "Flow -> fix_sub_megago");
+
+        var cVpos = parseBankEmailToCandidatesGas_(
+          "Comprobante de pago",
+          "no-reply@virtualpos.info",
+          "2026-12-22",
+          "Con fecha 22/12/2026 hemos procesado un pago por $5.000 entregado a Fundacion Las Rosas, gracias.",
+          "msg_vp_1",
+          baseState
+        );
+        assertEq(cVpos[0].fixedTemplateId, "fix_sub_fundacion_rosas", "VirtualPOS -> fix_sub_fundacion_rosas");
+
+        var cUnired = parseBankEmailToCandidatesGas_(
+          "Comprobante de Pago",
+          "comprobante@unired.pagototal.cl",
+          "2026-12-04",
+          "Detalle Autopistas TOTAL PAGADO: $30.796",
+          "msg_un_1",
+          baseState
+        );
+        assertEq(cUnired[0].fixedTemplateId, "fix_tag_autopistas", "Unired -> fix_tag_autopistas");
+
+        var cSenc = parseBankEmailToCandidatesGas_(
+          "Tu comprobante Sencillito.com",
+          "no-reply@sencillito.com",
+          "2026-12-10",
+          "Resumen Cuenta Vista 20-49 Empresa ENEL DISTRIBUCION Cliente 123456-7 $34.200 Id Trx: 9001 Empresa AGUAS ANDINAS Cliente 987654-3 $21.500 Id Trx: 9002",
+          "msg_sen_1",
+          baseState
+        );
+        assertEq(cSenc.length, 2, "Sencillito debe desglosar 2 cuentas");
+        assertEq(cSenc[0].fixedTemplateId, "fix_luz", "Ítem 1 Sencillito -> fix_luz");
+        assertEq(cSenc[1].fixedTemplateId, "fix_agua", "Ítem 2 Sencillito -> fix_agua");
+
+        // 7. Apple Pay instantáneo + Deduplicación contra Gmail Cargo en Cuenta al día siguiente
+        var ap1 = processApplePayPayload_(
+          baseState,
+          {{ action: "APPLE_PAY", amount: "$18.450", merchant: "Jumbo Bilbao", card: "Cuenta FAN ****2049", author: "el", date: "2026-12-06" }},
+          "2026-12-06T18:30:00.000Z"
+        );
+        assertEq(ap1.status, "ok", "Apple Pay ok");
+        assertEq(ap1.added, true, "Apple Pay agrega gasto nuevo");
+        assertEq(ap1.transaction.paymentMethod, "bch_vista", "Apple Pay FAN -> bch_vista");
+        assertEq(ap1.transaction.categoryId, "supermercado", "Jumbo -> supermercado");
+        assertEq(ap1.transaction.reconciled, false, "Apple Pay entra inicialmente como no conciliado");
+        assertEq(baseState.transactions.length, 1, "1 transacción en estado");
+
+        // Llega el correo de Banco de Chile al día siguiente por la misma compra de $18.450
+        var cJumboMail = parseBankEmailToCandidatesGas_(
+          "Cargo en Cuenta",
+          "enviodigital@bancochile.cl",
+          "2026-12-07",
+          "Se ha realizado una compra por $18.450 con cargo a Cuenta ****2049 en JUMBO BILBAO el 07/12/2026.",
+          "msg_jumbo_bch",
+          baseState
+        );
+        var dedupRes = integrateAutoTransactionGas_(baseState, cJumboMail[0], "2026-12-07T09:00:00.000Z");
+        assertEq(dedupRes.added, false, "Correo bancario NO debe duplicar gasto ya registrado por Apple Pay");
+        assertEq(dedupRes.matchedExisting, true, "Debe calzar con el gasto Apple Pay existente");
+        assertEq(baseState.transactions.length, 1, "Sigue habiendo solo 1 transacción");
+        assertEq(baseState.transactions[0].reconciled, true, "El gasto Apple Pay pasa automáticamente a conciliado");
+
+        // 8. Recibo de comercio (Google Play puntual) + Cargo en Cuenta Banco de Chile -> NO duplica
+        var cMovieGp = parseBankEmailToCandidatesGas_(
+          "El recibo de tu pedido de Google Play",
+          "googleplay-noreply@google.com",
+          "2026-12-08",
+          "Alquiler Película 4K Total: $3.990",
+          "msg_movie_gp",
+          baseState
+        );
+        var rMovie1 = integrateAutoTransactionGas_(baseState, cMovieGp[0], "2026-12-08T20:00:00.000Z");
+        assertEq(rMovie1.added, true, "Recibo Google Play puntual se agrega");
+
+        var cMovieBch = parseBankEmailToCandidatesGas_(
+          "Cargo en Cuenta",
+          "enviodigital@bancochile.cl",
+          "2026-12-08",
+          "Se ha realizado una compra por $3.990 con cargo a Cuenta ****2049 en GOOGLE *PLAY el 08/12/2026.",
+          "msg_movie_bch",
+          baseState
+        );
+        var rMovie2 = integrateAutoTransactionGas_(baseState, cMovieBch[0], "2026-12-08T20:02:00.000Z");
+        assertEq(rMovie2.added, false, "Cargo bancario del mismo recibo Google Play no debe duplicarse");
+        assertEq(baseState.transactions.length, 2, "Total acumulado = 2 transacciones");
+
+        // 9. Dos viajes Uber distintos del mismo monto el mismo día (2 avisos bancarios con distinto msgId) -> SÍ conserva ambos
+        var cUber1 = parseBankEmailToCandidatesGas_(
+          "Cargo en Cuenta",
+          "enviodigital@bancochile.cl",
+          "2026-12-09",
+          "Se ha realizado una compra por $4.500 con cargo a Cuenta ****2049 en UBER TRIP el 09/12/2026.",
+          "msg_uber_ida",
+          baseState
+        );
+        var cUber2 = parseBankEmailToCandidatesGas_(
+          "Cargo en Cuenta",
+          "enviodigital@bancochile.cl",
+          "2026-12-09",
+          "Se ha realizado una compra por $4.500 con cargo a Cuenta ****2049 en UBER TRIP el 09/12/2026.",
+          "msg_uber_vuelta",
+          baseState
+        );
+        var rU1 = integrateAutoTransactionGas_(baseState, cUber1[0], "2026-12-09T09:00:00.000Z");
+        var rU2 = integrateAutoTransactionGas_(baseState, cUber2[0], "2026-12-09T19:00:00.000Z");
+        assertEq(rU1.added, true, "Primer Uber se agrega");
+        assertEq(rU2.added, true, "Segundo Uber del mismo precio con distinto msgId también se conserva");
+        assertEq(baseState.transactions.length, 4, "Total acumulado = 4 transacciones");
+
+        // 10. Apple Pay desde el iPhone de Marie con CMR
+        var apMarie = processApplePayPayload_(
+          baseState,
+          {{ action: "APPLE_PAY", amount: "24.990,00", merchant: "Farmacias Cruz Verde", card: "CMR Mastercard", author: "ella", date: "2026-12-09" }},
+          "2026-12-09T20:15:00.000Z"
+        );
+        assertEq(apMarie.added, true, "Apple Pay de Marie se agrega");
+        assertEq(apMarie.transaction.author, "ella", "Autor = ella");
+        assertEq(apMarie.transaction.paymentMethod, "cmr_falabella", "Tarjeta CMR detectada");
+        assertEq(apMarie.transaction.categoryId, "salud_farmacia", "Cruz Verde -> salud_farmacia");
+
+        print("CODE_GS_AUTOMATION_OK");
+        """
+
+        res = subprocess.run([jsc_path, "-e", test_script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"Error en pruebas Code.gs JSC: {res.stdout} {res.stderr}")
+        self.assertIn("CODE_GS_AUTOMATION_OK", res.stdout)
 
 
 class TestFinanzasHTTPServer(unittest.TestCase):
