@@ -794,17 +794,52 @@ class TestCRDTMergeEngine(unittest.TestCase):
         assertEq(cLoanMama[0].loanPerson, "Mamá", "Debe asignar Mamá como deudor");
         assertEq(cLoanMama[0].paymentMethod, "bch_vista", "Cuenta Vista 20-49 -> bch_vista");
 
-        // 6. Banco BICE Nómina + Apple ($89.990 vs $10.990 vs $9.990) + Google Play + Flow + VirtualPOS + Unired + Sencillito
+        // 6. Banco BICE Nómina (fin de mes -> budgetMonth mes siguiente) + Itaú Empresas (Bono/Anticipo Vías SpA) + Apple + Google Play + Flow + VirtualPOS + Unired + Sencillito
         var cBice = parseBankEmailToCandidatesGas_(
           "Orden de Pago por Nómina",
           "biceinforma@bancobice.cl",
           "2026-11-30",
-          "Se ha procesado pago Monto: $1.950.807 Fecha de Pago: 30-11-2026",
+          "Se ha procesado pago Monto: 1.150.807 Fecha de Pago: 30-11-2026",
           "msg_bice_1",
           baseState
         );
         assertEq(cBice[0].type, "income", "Nómina BICE -> income");
-        assertEq(cBice[0].amount, 1950807, "Monto sueldo líquido");
+        assertEq(cBice[0].amount, 1150807, "Monto saldo líquido nómina");
+        assertEq(cBice[0].budgetMonth, "2026-12", "Nómina día 30/11 debe imputarse al presupuesto de 2026-12");
+
+        var cBiceDec = parseBankEmailToCandidatesGas_(
+          "Orden de Pago por Nómina",
+          "biceinforma@bancobice.cl",
+          "2026-12-30",
+          "Se ha procesado pago Monto: 1.150.807 Fecha de Pago: 30-12-2026",
+          "msg_bice_dec",
+          baseState
+        );
+        assertEq(cBiceDec[0].budgetMonth, "2027-01", "Nómina 30/12 debe cruzar de año hacia 2027-01");
+
+        var cItauBono = parseBankEmailToCandidatesGas_(
+          "Comprobante de Transferencia a Terceros",
+          "itauempresas@itau.cl",
+          "2026-12-04",
+          "Comprobante de transferencia a terceros Hola Mauricio, adjuntamos el detalle de la transferencia realizada por VIAS SPA . Monto de transferencia $ 650.000 Mensaje de VIAS SPA: Bono Datos de Mauricio Destinatario: Mauricio Banco: Banco de Chile Fecha de la transacción: 04/12/2026 - 18:25:40",
+          "msg_itau_bono",
+          baseState
+        );
+        assertEq(cItauBono.length, 1, "Debe detectar transferencia entrante Itaú Empresas");
+        assertEq(cItauBono[0].type, "income", "Itaú Empresas VIAS SPA -> income");
+        assertEq(cItauBono[0].amount, 650000, "Monto Bono $650.000");
+        assertEq(cItauBono[0].categoryId, "ingreso_extra", "Bono/Incentivo -> ingreso_extra");
+        assertEq(cItauBono[0].date, "2026-12-04", "Fecha Itaú 04/12/2026");
+
+        var cItauAnticipo = parseBankEmailToCandidatesGas_(
+          "Comprobante de Transferencia a Terceros",
+          "itauempresas@itau.cl",
+          "2026-12-15",
+          "Comprobante de transferencia a terceros realizada por VIAS SPA. Monto de transferencia $ 800.000 Mensaje de VIAS SPA: Anticipo quincena Datos de Mauricio Fecha de la transacción: 15/12/2026 - 12:00:00",
+          "msg_itau_ant",
+          baseState
+        );
+        assertEq(cItauAnticipo[0].categoryId, "ingreso_sueldo", "Anticipo quincena VIAS SPA -> ingreso_sueldo");
 
         var cApUltra = parseBankEmailToCandidatesGas_(
           "Tu recibo de Apple",

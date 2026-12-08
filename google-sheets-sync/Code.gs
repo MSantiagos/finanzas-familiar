@@ -1476,6 +1476,18 @@ function resolveApplePayMethodGas_(cardRaw, author) {
   return author === 'ella' ? 'cuenta_mujer' : 'cmr_falabella';
 }
 
+function nextYearMonthIsoGas_(isoDate) {
+  var m = String(isoDate || '').match(/^(\d{4})-(\d{2})/);
+  if (!m) return '';
+  var y = parseInt(m[1], 10);
+  var mo = parseInt(m[2], 10) + 1;
+  if (mo > 12) {
+    mo = 1;
+    y += 1;
+  }
+  return y + '-' + ('0' + mo).slice(-2);
+}
+
 function gmailFingerprintChannel_(fp) {
   var s = String(fp || '');
   if (!s) return '';
@@ -1484,7 +1496,8 @@ function gmailFingerprintChannel_(fp) {
     s.indexOf('gmail_tef_') === 0 ||
     s.indexOf('gmail_khipu_') === 0 ||
     s.indexOf('gmail_cmr_pay_') === 0 ||
-    s.indexOf('gmail_bice_') === 0
+    s.indexOf('gmail_bice_') === 0 ||
+    s.indexOf('gmail_itau_') === 0
   ) {
     return 'bank';
   }
@@ -1596,6 +1609,7 @@ function integrateAutoTransactionGas_(state, cand, nowStr) {
   if (cand.bankFingerprint) finalTx.bankFingerprint = cand.bankFingerprint;
   if (cand.fixedTemplateId) finalTx.fixedTemplateId = cand.fixedTemplateId;
   if (cand.loanPerson) finalTx.loanPerson = cand.loanPerson;
+  if (cand.budgetMonth) finalTx.budgetMonth = cand.budgetMonth;
 
   txs.push(finalTx);
   return { added: true, matchedExisting: false, transaction: finalTx };
@@ -1829,14 +1843,15 @@ function parseBankEmailToCandidatesGas_(subjectRaw, fromRaw, msgDateIso, rawHtml
     return out;
   }
 
-  // 5. Banco BICE — Orden de Pago por Nómina (Sueldo Vias SpA)
+  // 5. Banco BICE — Orden de Pago por Nómina (Sueldo Vias SpA; si llega del 25 al 31 financia el mes siguiente)
   if (fromLower.indexOf('bancobice') !== -1 && subjLower.indexOf('orden de pago por nomina') !== -1) {
     var mNomAmt = textNorm.match(/Monto:\s*\$?([\d.,]+)/i);
     var mNomDate = textNorm.match(/Fecha de Pago:\s*(\d{2}[\-\/]\d{2}[\-\/]\d{4})/i);
     var amtNom = mNomAmt ? parseClpAmountGas_(mNomAmt[1]) : 0;
     if (amtNom > 0) {
       var dtNom = mNomDate ? parseDateToIsoGas_(mNomDate[1], msgDateIso) : msgDateIso;
-      out.push({
+      var dayNom = parseInt(String(dtNom).slice(8, 10), 10) || 1;
+      var candNom = {
         id: 'tx_gmail_' + safeMsgId,
         date: dtNom,
         type: 'income',
@@ -1848,7 +1863,11 @@ function parseBankEmailToCandidatesGas_(subjectRaw, fromRaw, msgDateIso, rawHtml
         reconciled: true,
         bankFingerprint: 'gmail_bice_nomina_' + safeMsgId,
         sourceKind: 'gmail'
-      });
+      };
+      if (dayNom >= 25) {
+        candNom.budgetMonth = nextYearMonthIsoGas_(dtNom);
+      }
+      out.push(candNom);
     }
     return out;
   }
@@ -2015,6 +2034,39 @@ function parseBankEmailToCandidatesGas_(subjectRaw, fromRaw, msgDateIso, rawHtml
     return out;
   }
 
+  // 12. Itaú Empresas — Comprobante de Transferencia a Terceros entrante (ej. Vías SpA: Bono, Anticipo, Retiro)
+  if (fromLower.indexOf('itau.cl') !== -1 && subjLower.indexOf('transferencia') !== -1) {
+    var mItAmt = textNorm.match(/Monto de transferencia\s+\$\s*([\d.,]+)/i);
+    var mItDate = textNorm.match(/Fecha de la transacci[oó]n:\s*(\d{2}\/\d{2}\/\d{4})/i);
+    var mItSender = textNorm.match(/realizada por\s+([^.\n]+?)\s*(?:\.|Monto)/i);
+    var mItMsg = textNorm.match(/Mensaje de [^:]+:\s*(.+?)\s*Datos de/i);
+    var amtIt = mItAmt ? parseClpAmountGas_(mItAmt[1]) : 0;
+    if (amtIt > 0) {
+      var dtIt = mItDate ? parseDateToIsoGas_(mItDate[1], msgDateIso) : msgDateIso;
+      var senderIt = mItSender ? mItSender[1].trim() : 'Itaú Empresas';
+      var msgIt = mItMsg ? mItMsg[1].trim() : '';
+      var msgItLower = stripAccentsGas_(msgIt.toLowerCase());
+      var senderItLower = stripAccentsGas_(senderIt.toLowerCase());
+      var isExtraBonus = /(?:bono|incentivo|premio|aguinaldo|comision|extra)/.test(msgItLower);
+      var catIt = isExtraBonus || senderItLower.indexOf('vias') === -1 ? 'ingreso_extra' : 'ingreso_sueldo';
+      var pmIt = isVistaOrFanAccountGas_(textNorm) ? 'bch_vista' : 'bch_ctacte';
+      out.push({
+        id: 'tx_gmail_' + safeMsgId,
+        date: dtIt,
+        type: 'income',
+        amount: amtIt,
+        categoryId: catIt,
+        paymentMethod: pmIt,
+        author: 'el',
+        note: '[Auto] Abono ' + senderIt + (msgIt ? ' — ' + msgIt : ''),
+        reconciled: true,
+        bankFingerprint: 'gmail_itau_' + safeMsgId,
+        sourceKind: 'gmail'
+      });
+    }
+    return out;
+  }
+
   return out;
 }
 
@@ -2044,6 +2096,7 @@ function scanGmailIntoState_(existingState, daysBack, nowStr) {
     'from:enviodigital@bancochile.cl OR ' +
     'from:serviciodetransferencias@bancochile.cl OR ' +
     'from:biceinforma@bancobice.cl OR ' +
+    'from:itauempresas@itau.cl OR ' +
     'from:no_reply@email.apple.com OR ' +
     'from:googleplay-noreply@google.com OR ' +
     'from:info@flow.cl OR ' +
