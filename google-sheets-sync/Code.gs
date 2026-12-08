@@ -1361,8 +1361,10 @@ function matchFixedTemplateInGas_(rawDesc, amount, fixedTemplates) {
     fix_sub_sosafe: true
   };
 
-  var bestTpl = null;
-  var bestDiff = 999999999;
+  var bestExplicitTpl = null;
+  var bestExplicitDiff = 999999999;
+  var bestGenericTpl = null;
+  var bestGenericDiff = 999999999;
 
   for (var i = 0; i < fixedTemplates.length; i++) {
     var tpl = fixedTemplates[i];
@@ -1389,16 +1391,21 @@ function matchFixedTemplateInGas_(rawDesc, amount, fixedTemplates) {
         var tol = matchedKw === 'apple.com/bill' ? Math.max(1200, est * 0.08) : Math.max(6000, est * 0.28);
         var diff = Math.abs(amt - est);
         if (diff > tol) continue;
-        if (diff < bestDiff) {
-          bestDiff = diff;
-          bestTpl = tpl;
+        if (!genericGateway) {
+          if (diff < bestExplicitDiff) {
+            bestExplicitDiff = diff;
+            bestExplicitTpl = tpl;
+          }
+        } else if (diff < bestGenericDiff) {
+          bestGenericDiff = diff;
+          bestGenericTpl = tpl;
         }
         continue;
       }
     }
     return tpl;
   }
-  return bestTpl;
+  return bestExplicitTpl || bestGenericTpl;
 }
 
 function lookupLearnedContactGas_(rawText, state) {
@@ -1848,7 +1855,9 @@ function parseBankEmailToCandidatesGas_(subjectRaw, fromRaw, msgDateIso, rawHtml
 
   // 6. Apple — "Tu recibo de Apple" (Gemini/20TB, iCloud+, Imou, Apple Music, SOSAFE)
   if (fromLower.indexOf('email.apple.com') !== -1 && subjLower.indexOf('tu recibo de apple') !== -1) {
-    var mApTotal = textNorm.match(/(?:TOTAL|Visa\s*[•.\s]*\d{4})\s*\$([\d.,]+)/i);
+    var mApTotal =
+      textNorm.match(/\bTOTAL\s*\$([\d.,]+)/i) ||
+      textNorm.match(/(?:Visa|Mastercard|Apple\s+Pay|Debito|Débito)\s*[•.\-\s]*\d{4}\s*\$([\d.,]+)/i);
     var amtAp = mApTotal ? parseClpAmountGas_(mApTotal[1]) : 0;
     if (amtAp > 0) {
       var mApDate = textNorm.match(/(?:Factura|FECHA DEL RECIBO)\s+(\d{1,2}(?:\s+de\s+[a-zA-Z]+\s+de\s+20\d{2}|\/\d{2}\/20\d{2}))/i);

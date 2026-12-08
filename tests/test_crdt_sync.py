@@ -820,12 +820,14 @@ class TestCRDTMergeEngine(unittest.TestCase):
         var cApIcloud = parseBankEmailToCandidatesGas_(
           "Tu recibo de Apple",
           "no_reply@email.apple.com",
-          "2026-12-09",
-          "iCloud+ con 2 TB de almacenamiento TOTAL $10.990",
+          "2026-12-02",
+          "Factura 1 de diciembre de 2026 iCloud+ con 2 TB (mensual) $10.990 Subtotal $9.235 IVA (19%) $1.755 Visa •••• 9054 $10.990",
           "msg_ap_2",
           baseState
         );
+        assertEq(cApIcloud[0].amount, 10990, "Recibo Apple con Subtotal+IVA debe tomar total $10.990 y NO Subtotal $9.235");
         assertEq(cApIcloud[0].fixedTemplateId, "fix_sub_icloud", "Apple $10.990 -> fix_sub_icloud");
+        assertEq(cApIcloud[0].date, "2026-12-01", "Fecha Factura 1 de diciembre -> 2026-12-01");
 
         var cApImou = parseBankEmailToCandidatesGas_(
           "Tu recibo de Apple",
